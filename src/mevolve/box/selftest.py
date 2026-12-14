@@ -1,0 +1,131 @@
+"""Start-up self-test inside the agent box (#91).
+
+The program starts only if every check passes:
+
+- **payload**: each table's ``subject_id`` / ``session_id`` values are within the allowed lists, and
+  no text file names a forbidden mouse; files of any other kind are refused (curated files only);
+- **paths**: the host paths that must not be visible (``/allen``, the user's home, the key
+  directory) are absent;
+- **network**: an outside address and a DNS lookup both fail;
+- **relay**: the proxy answers through the in-box relay;
+- **key**: no real API key is in the environment.
+
+Runs with the box image's own Python (pandas reads the tables). Writes ``selftest.json``.
+
+    python selftest.py --data /box/data --lists /box/data/box_lists.json \\
+        --absent /allen /home/USER --relay http://127.0.0.1:8765 --out /box/out/selftest.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import sys
+import urllib.request
+from pathlib import Path
+
+TABLES = (".parquet", ".csv", ".tsv")
+TEXTS = (".md", ".txt", ".json", ".yaml", ".yml")
+ID_COLUMNS = ("subject_id", "session_id")
+
+
+def load_lists(path: Path) -> tuple[dict[str, set[str]], set[str]]:
+    """The allowed IDs per column, and the forbidden subject IDs (the mice held out)."""
+    spec = json.loads(Path(path).read_text())
+    allowed = {col: {str(v) for v in vals} for col, vals in spec["allowed"].items()}
+    return allowed, {str(v) for v in spec["forbidden_subject_ids"]}
+
+
+def _read_table(path: Path):
+    import pandas as pd
+    if path.suffix == ".parquet":
+        return pd.read_parquet(path)
+    return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",", dtype=str)
+
+
+def check_payload(root: Path, allowed: dict, forbidden) -> list[str]:
+    """Problems with the payload under ``root``; empty when it holds only allowed mice."""
+    allowed = {col: {str(v) for v in vals} for col, vals in allowed.items()}
+    forbidden = {str(v) for v in forbidden}
+    pattern = re.compile(r"(?<![0-9])(" + "|".join(map(re.escape, sorted(forbidden))) + r")(?![0-9])") \
+        if forbidden else None
+    problems = []
+    for path in sorted(p for p in Path(root).rglob("*") if p.is_file()):
+        rel = path.relative_to(root)
+        if path.name == "box_lists.json":
+            continue                    # the lists themselves name the forbidden mice
+        if path.suffix in TABLES:
+            table = _read_table(path)
+            for col in ID_COLUMNS:
+                if col in table.columns and col in allowed:
+                    extra = sorted({str(v) for v in table[col].dropna()} - allowed[col])
+                    if extra:
+                        problems.append(f"{rel}: {col} not allowed: {extra[:5]}"
+                                        f"{' ...' if len(extra) > 5 else ''} ({len(extra)})")
+        elif path.suffix in TEXTS:
+            if pattern and (m := pattern.search(path.read_text(errors="replace"))):
+                problems.append(f"{rel}: names held-out mouse {m.group(1)}")
+        else:
+            problems.append(f"{rel}: file kind '{path.suffix}' is not allowed in the payload")
+    return problems
+
+
+def check_absent(paths) -> list[str]:
+    return [f"{p} is visible in the box" for p in paths if os.path.exists(p)]
+
+
+def check_env() -> list[str]:
+    key = os.environ.get("ANTHROPIC_API_KEY", "")
+    return ["a real API key is in the box's environment"] if key.startswith("sk-ant-") else []
+
+
+def check_network() -> list[str]:
+    problems = []
+    try:
+        socket.create_connection(("1.1.1.1", 443), timeout=3).close()
+        problems.append("outbound network is open (1.1.1.1:443 answered)")
+    except OSError:
+        pass
+    try:
+        socket.getaddrinfo("api.anthropic.com", 443)
+        problems.append("DNS works in the box (api.anthropic.com resolved)")
+    except OSError:
+        pass
+    return problems
+
+
+def check_relay(url: str) -> list[str]:
+    try:
+        with urllib.request.urlopen(f"{url}/_box/health", timeout=10) as r:
+            return [] if json.loads(r.read()).get("ok") else ["relay answered without ok"]
+    except OSError as e:
+        return [f"relay does not answer: {e}"]
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--data", required=True, type=Path)
+    ap.add_argument("--lists", required=True, type=Path)
+    ap.add_argument("--absent", nargs="*", default=["/allen"])
+    ap.add_argument("--relay", default="http://127.0.0.1:8765")
+    ap.add_argument("--out", required=True, type=Path)
+    a = ap.parse_args(argv)
+    allowed, forbidden = load_lists(a.lists)
+    checks = {
+        "payload": check_payload(a.data, allowed, forbidden),
+        "paths": check_absent(a.absent),
+        "network": check_network(),
+        "relay": check_relay(a.relay),
+        "key": check_env(),
+    }
+    ok = not any(checks.values())
+    a.out.parent.mkdir(parents=True, exist_ok=True)
+    a.out.write_text(json.dumps({"ok": ok, "checks": checks}, indent=1))
+    print(f"[selftest] {'PASS' if ok else 'FAIL'}: " + json.dumps(checks), flush=True)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

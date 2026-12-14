@@ -1,0 +1,211 @@
+"""The agent box's host-side API proxy (#91): it holds the key, refuses what the box must not use,
+and counts every dollar against one cap. Tested against a fake upstream: no API spend."""
+import http.client
+import http.server
+import json
+import socket
+import threading
+
+import pytest
+
+from mevolve.box import proxy
+
+KEY = "sk-test-not-a-real-key"
+
+
+class _UnixConnection(http.client.HTTPConnection):
+    """An HTTP client over the proxy's unix socket, as the in-box relay sees it."""
+
+    def __init__(self, path):
+        super().__init__("box")
+        self._path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self._path)
+
+
+class _Upstream:
+    """A fake api.anthropic.com: records what it received and answers with canned usage."""
+
+    def __init__(self, stream=False):
+        self.requests = []
+        upstream = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                upstream.requests.append({"path": self.path, "headers": dict(self.headers),
+                                          "body": json.loads(body)})
+                if stream:
+                    events = [
+                        ("message_start", {"type": "message_start", "message": {
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 1000, "output_tokens": 1,
+                                      "cache_read_input_tokens": 0,
+                                      "cache_creation_input_tokens": 0}}}),
+                        ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                                 "delta": {"type": "text_delta", "text": "hi"}}),
+                        ("message_delta", {"type": "message_delta",
+                                           "usage": {"output_tokens": 500}}),
+                        ("message_stop", {"type": "message_stop"}),
+                    ]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for name, data in events:
+                        self.wfile.write(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
+                        self.wfile.flush()
+                else:
+                    out = json.dumps({"type": "message", "model": "claude-opus-5-5",
+                                      "content": [{"type": "text", "text": "hi"}],
+                                      "usage": {"input_tokens": 1000, "output_tokens": 500}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+@pytest.fixture
+def box(tmp_path):
+    """Start a proxy on a unix socket against a fake upstream; yield (call, upstream, ledger)."""
+    def start(stream=False, cap_usd=10.0):
+        upstream = _Upstream(stream=stream)
+        ledger = proxy.Ledger(tmp_path / "ledger.jsonl", cap_usd=cap_usd)
+        sock = str(tmp_path / "api.sock")
+        server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream=upstream.url)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        started.append((server, upstream))
+
+        def call(method, path, body=None, headers=None):
+            conn = _UnixConnection(sock)
+            data = json.dumps(body).encode() if body is not None else None
+            conn.request(method, path, body=data, headers={"content-type": "application/json",
+                                                            **(headers or {})})
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+
+        return call, upstream, ledger
+
+    started = []
+    yield start
+    for server, upstream in started:
+        server.shutdown()
+        upstream.close()
+
+
+def _message(**extra):
+    return {"model": "claude-opus-5-5", "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}], **extra}
+
+
+# -- what the proxy refuses -------------------------------------------------------------------
+
+def test_only_post_messages_is_allowed():
+    assert proxy.refusal("POST", "/v1/messages", _message()) is None
+    assert proxy.refusal("GET", "/v1/messages", _message())
+    assert proxy.refusal("POST", "/v1/complete", _message())
+    assert proxy.refusal("POST", "/v1/files", _message())
+    assert proxy.refusal("POST", "/v1/messages/batches", _message())
+
+
+@pytest.mark.parametrize("tool_type", ["web_search_20260209", "web_fetch_20260209",
+                                       "code_execution_20260521", "computer_toolset_20260801",
+                                       "mcp_toolset", "bash_20250124"])
+def test_server_and_typed_tools_are_refused(tool_type):
+    assert proxy.refusal("POST", "/v1/messages",
+                         _message(tools=[{"type": tool_type, "name": "t"}]))
+
+
+def test_custom_tools_pass():
+    tool = {"name": "run_cell", "description": "run code",
+            "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
+    assert proxy.refusal("POST", "/v1/messages", _message(tools=[tool])) is None
+
+
+@pytest.mark.parametrize("key", ["mcp_servers", "container"])
+def test_mcp_servers_and_containers_are_refused(key):
+    assert proxy.refusal("POST", "/v1/messages", _message(**{key: [{"type": "url"}]}))
+
+
+def test_unpriced_model_and_fast_mode_are_refused():
+    # An unknown model has no price, so the cap could not count it.
+    assert proxy.refusal("POST", "/v1/messages", {**_message(), "model": "claude-unknown-9"})
+    assert proxy.refusal("POST", "/v1/messages", _message(speed="fast"))
+
+
+# -- cost and cap -----------------------------------------------------------------------------
+
+def test_cost_counts_every_token_kind():
+    usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+             "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 1_000_000}
+    p = proxy.PRICES["claude-opus-5-5"]
+    assert proxy.cost_usd("claude-opus-5-5", usage) == pytest.approx(
+        p["input"] + p["output"] + p["cache_read"] + p["cache_write"])
+
+
+def test_ledger_stops_at_cap(tmp_path):
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0)
+    assert ledger.allows()
+    ledger.record({"cost_usd": 0.6})
+    assert ledger.allows()
+    ledger.record({"cost_usd": 0.6})
+    assert not ledger.allows()
+    assert proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0).total == pytest.approx(1.2)  # survives restart
+
+
+# -- end to end over the unix socket ----------------------------------------------------------
+
+def test_key_is_injected_and_client_key_is_dropped(box):
+    call, upstream, ledger = box()
+    status, body = call("POST", "/v1/messages", _message(),
+                        headers={"x-api-key": "box-dummy", "x-mevolve-tag": "run1/ep3"})
+    assert status == 200 and json.loads(body)["content"][0]["text"] == "hi"
+    sent = {k.lower(): v for k, v in upstream.requests[0]["headers"].items()}
+    assert sent["x-api-key"] == KEY
+    assert "x-mevolve-tag" not in sent
+    row = json.loads((ledger.path).read_text().splitlines()[-1])
+    assert row["tag"] == "run1/ep3"
+    assert row["usage"]["input_tokens"] == 1000 and row["usage"]["output_tokens"] == 500
+    assert row["cost_usd"] == pytest.approx(proxy.cost_usd("claude-opus-5-5", row["usage"]))
+
+
+def test_streamed_usage_is_counted(box):
+    call, upstream, ledger = box(stream=True)
+    status, body = call("POST", "/v1/messages", _message(stream=True))
+    assert status == 200 and b"message_stop" in body
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert row["usage"]["input_tokens"] == 1000 and row["usage"]["output_tokens"] == 500
+
+
+def test_refused_request_never_reaches_upstream(box):
+    call, upstream, ledger = box()
+    status, body = call("POST", "/v1/messages",
+                        _message(tools=[{"type": "web_search_20260209", "name": "web_search"}]))
+    assert status == 403 and b"web_search" in body
+    assert upstream.requests == []
+
+
+def test_cap_blocks_before_upstream(box):
+    call, upstream, ledger = box(cap_usd=0.0)
+    status, _ = call("POST", "/v1/messages", _message())
+    assert status == 429
+    assert upstream.requests == []
+
+
+def test_health_answers_without_upstream(box):
+    call, upstream, ledger = box()
+    status, body = call("GET", "/_box/health")
+    assert status == 200 and json.loads(body)["ok"] is True
+    assert upstream.requests == []

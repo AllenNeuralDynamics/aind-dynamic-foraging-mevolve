@@ -1,0 +1,84 @@
+"""The agent box's start-up self-test (#91): the box refuses to start the program unless the data
+it holds are only the allowed mice, the key is absent, and nothing outside is visible."""
+import json
+
+import pandas as pd
+import pytest
+
+from mevolve.box import selftest
+
+ALLOWED = {"subject_id": ["111", "112"], "session_id": ["111_a", "112_a"]}
+FORBIDDEN = ["999", "998"]
+
+
+def _payload(tmp_path, files):
+    for name, content in files.items():
+        p = tmp_path / name
+        if isinstance(content, pd.DataFrame):
+            if name.endswith(".parquet"):
+                content.to_parquet(p)
+            else:
+                content.to_csv(p, index=False)
+        else:
+            p.write_text(content)
+    return tmp_path
+
+
+def test_clean_payload_passes(tmp_path):
+    d = _payload(tmp_path, {
+        "mice.parquet": pd.DataFrame({"subject_id": ["111", "112"], "sex": ["F", "M"]}),
+        "sessions.csv": pd.DataFrame({"subject_id": ["111"], "session_id": ["111_a"]}),
+        "README.md": "Columns: subject_id, sex.",
+    })
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []
+
+
+def test_table_with_a_foreign_mouse_fails(tmp_path):
+    d = _payload(tmp_path, {"mice.parquet": pd.DataFrame({"subject_id": ["111", "999"]})})
+    problems = selftest.check_payload(d, ALLOWED, FORBIDDEN)
+    assert problems and "999" in problems[0]
+
+
+def test_ids_compare_as_text(tmp_path):
+    # A subject id read back as an integer must still match the allowed list.
+    d = _payload(tmp_path, {"mice.parquet": pd.DataFrame({"subject_id": [111, 112]})})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []
+
+
+def test_table_with_a_foreign_session_fails(tmp_path):
+    d = _payload(tmp_path, {"s.csv": pd.DataFrame({"subject_id": ["111"], "session_id": ["111_zz"]})})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)
+
+
+def test_text_naming_a_forbidden_mouse_fails(tmp_path):
+    d = _payload(tmp_path, {"notes.md": "Mouse 998 was odd."})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)
+
+
+def test_forbidden_id_inside_a_longer_number_is_not_a_match(tmp_path):
+    d = _payload(tmp_path, {"notes.md": "Session 19990 had 9981 trials."})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []
+
+
+def test_unknown_file_kind_fails(tmp_path):
+    d = _payload(tmp_path, {"blob.bin": "x"})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)
+
+
+def test_real_looking_key_in_env_fails(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-abc")
+    assert selftest.check_env()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "box-no-key")
+    assert selftest.check_env() == []
+
+
+def test_paths_that_must_be_absent(tmp_path):
+    assert selftest.check_absent([str(tmp_path / "nope")]) == []
+    assert selftest.check_absent([str(tmp_path)])
+
+
+def test_allowed_file_round_trip(tmp_path):
+    p = tmp_path / "allowed.json"
+    p.write_text(json.dumps({"allowed": ALLOWED, "forbidden_subject_ids": FORBIDDEN}))
+    allowed, forbidden = selftest.load_lists(p)
+    assert allowed["subject_id"] == {"111", "112"} and forbidden == {"999", "998"}

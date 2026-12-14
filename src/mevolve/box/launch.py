@@ -1,0 +1,132 @@
+"""Launch a program in the agent box under Slurm (#91).
+
+A run config (JSON) names the image, the payload, the output directory, the dollar cap, the key
+file, the program and its Slurm size. The launcher checks the payload against its manifest, then
+writes an sbatch script that:
+
+1. starts the host-side proxy (``proxy.py``) on a unix socket in node-local temp, holding the key;
+2. runs ``apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none`` with
+   only the payload (read-only), this code (read-only), the socket directory and the output
+   directory bound in;
+3. inside, ``inbox.sh`` starts the relay, runs the self-test, and only then the program.
+
+The key never enters the script, the box or the Slurm log.
+
+    python -m mevolve.box.launch run.json            # write OUT/box.sbatch and submit it
+    python -m mevolve.box.launch run.json --dry-run  # write it and print it, submit nothing
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+CODE = Path(__file__).resolve().parent
+BOX_ENV = {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8765",
+    "ANTHROPIC_API_KEY": "box-no-key",
+    "BOX_HOME": "/box/out/home",        # inbox.sh exports it as HOME: apptainer ignores --env HOME
+    "CLAUDE_CONFIG_DIR": "/box/out/home/.claude",
+    "TMPDIR": "/tmp",                   # bound to OUT/tmp; the image's own /tmp is read-only
+    "MPLCONFIGDIR": "/box/out/home/.matplotlib",
+    "PYTHONNOUSERSITE": "1",
+}
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def verify_payload(payload: Path) -> dict:
+    """Refuse a payload whose files differ from ``manifest.json``, or that holds unlisted files."""
+    payload = Path(payload)
+    manifest = json.loads((payload / "manifest.json").read_text())
+    listed = manifest["files"]
+    present = {str(p.relative_to(payload)) for p in payload.rglob("*")
+               if p.is_file() and p.name != "manifest.json"}
+    if extra := sorted(present - set(listed)):
+        raise ValueError(f"payload files not in the manifest: {extra}")
+    for name, digest in listed.items():
+        if not (payload / name).is_file():
+            raise ValueError(f"payload file missing: {name}")
+        if _sha256(payload / name) != digest:
+            raise ValueError(f"payload file differs from its manifest digest: {name}")
+    return manifest
+
+
+def sbatch_script(cfg: dict) -> str:
+    """The sbatch script for one box run. ``cfg`` is the run config (see the module doc)."""
+    out = Path(cfg["out"])
+    s = cfg["slurm"]
+    env = {**BOX_ENV, **cfg.get("env", {}), "BOX_ABSENT": " ".join(cfg.get("absent", ["/allen"]))}
+    env_flag = ",".join(f"{k}={v}" for k, v in env.items())
+    program = " ".join(shlex.quote(str(a)) for a in cfg["program"])
+    q = shlex.quote
+    return f"""#!/bin/bash
+#SBATCH --job-name=box-{cfg['name']}
+#SBATCH --partition={s['partition']}
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task={s['cpus']}
+#SBATCH --mem={s['mem']}
+#SBATCH --time={s['time']}
+# Agent box run (MEvolve #91). Never turn on shell tracing here: the proxy reads the key file.
+set -euo pipefail
+SOCK=$(mktemp -d "${{TMPDIR:-/tmp}}/box-sock.XXXXXX")
+python3 {q(str(CODE / 'proxy.py'))} --socket "$SOCK/api.sock" --key-file {q(str(cfg['key_file']))} \\
+  --ledger {q(str(out / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} > {q(str(out / 'proxy.log'))} 2>&1 &
+PROXY=$!
+trap 'kill $PROXY 2>/dev/null; rm -rf "$SOCK"' EXIT
+mkdir -p {q(str(out / 'tmp'))}
+for _ in $(seq 50); do [ -S "$SOCK/api.sock" ] && break; sleep 0.2; done
+apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none \\
+  --bind "$SOCK":/box/sock \\
+  --bind {q(str(CODE))}:/box/code:ro \\
+  --bind {q(str(cfg['payload']))}:/box/data:ro \\
+  --bind {q(str(out))}:/box/out \\
+  --bind {q(str(out / 'tmp'))}:/tmp \\
+  --env {q(env_flag)} \\
+  {q(str(cfg['image']))} \\
+  /bin/bash /box/code/inbox.sh {program}
+"""
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("config", type=Path)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    cfg = json.loads(a.config.read_text())
+    manifest = verify_payload(Path(cfg["payload"]))
+    out = Path(cfg["out"])
+    out.mkdir(parents=True, exist_ok=True)
+    git = subprocess.run(["git", "-C", str(CODE), "rev-parse", "HEAD"], capture_output=True,
+                         text=True).stdout.strip()
+    dirty = bool(subprocess.run(["git", "-C", str(CODE), "status", "--porcelain", "--", "."],
+                                capture_output=True, text=True).stdout.strip())
+    (out / "launch.json").write_text(json.dumps({
+        "config": cfg, "mevolve_git_sha": git, "box_code_dirty": dirty,
+        "image_sha256": _sha256(Path(cfg["image"])),
+        "payload_manifest_sha256": _sha256(Path(cfg["payload"]) / "manifest.json"),
+        "payload_files": len(manifest["files"])}, indent=1))
+    script = out / "box.sbatch"
+    script.write_text(sbatch_script(cfg))
+    if a.dry_run:
+        print(script.read_text())
+        return 0
+    log = Path(cfg.get("log_dir", "~/logfile")).expanduser() / f"box-{cfg['name']}-%j.log"
+    res = subprocess.run(["sbatch", "--parsable", f"--output={log}", f"--error={log}", str(script)],
+                         capture_output=True, text=True)
+    print(res.stdout.strip() or res.stderr.strip())
+    return res.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
