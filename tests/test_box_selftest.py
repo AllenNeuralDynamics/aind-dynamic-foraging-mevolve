@@ -288,3 +288,30 @@ def test_unused_categories_are_scanned(tmp_path, col):
                        **({"group": values} if col == "group" else {})})
     df.to_parquet(tmp_path / "t.parquet")
     assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+# -- Copilot round 20 ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("hidden", [999, "999"])
+def test_a_long_list_cell_is_scanned_in_full(tmp_path, hidden):
+    # numpy prints a long array with "..." in the middle: the scan must not read the display
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    kind = pa.int64() if isinstance(hidden, int) else pa.string()
+    cell = [1 if kind == pa.int64() else "x"] * 2000
+    cell[1000] = hidden
+    pq.write_table(pa.table({"subject_id": ["111"], "near": pa.array([cell], type=pa.list_(kind))}),
+                   tmp_path / "t.parquet")
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+def test_nested_measurements_are_numbers_and_keys_are_text(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    ok = pa.table({"subject_id": ["111"], "s": pa.array([{"a": 0.999, "b": 999.5}])})
+    pq.write_table(ok, tmp_path / "t.parquet")
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN) == []
+    bad = pa.table({"subject_id": ["111"],
+                    "m": pa.array([[("999", 1.0)]], type=pa.map_(pa.string(), pa.float64()))})
+    pq.write_table(bad, tmp_path / "t.parquet")
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)

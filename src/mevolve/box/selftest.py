@@ -197,9 +197,44 @@ def _scan_values(rel, name: str, series, pattern, numbers: set[int]) -> str | No
         if hit := sorted(_numbers(series) & numbers):
             return f"{rel}: {name} holds held-out mouse {hit[0]}"
     elif kind in "OSUT":
-        for value in series.dropna().astype(str).unique():
-            if m := pattern.search(_norm(value)):
-                return f"{rel}: {name} names held-out mouse {m.group(1)}"
+        values = series.dropna()
+        if pd.api.types.infer_dtype(values, skipna=True) in ("string", "empty"):
+            leaves = values.unique()             # plain text: each distinct value once
+        else:                                    # lists, structs, maps: their contents, not a display
+            leaves = (leaf for v in values for leaf in _leaves(v))
+        for leaf in leaves:
+            if why := _scan_leaf(leaf, pattern, numbers):
+                return f"{rel}: {name} {why}"
+    return None
+
+
+def _leaves(value):
+    """The scalars inside a nested cell: list, array and tuple items, and dict keys and values."""
+    import numpy as np
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield k
+            yield from _leaves(v)
+    elif isinstance(value, (list, tuple, np.ndarray)):
+        for v in value:
+            yield from _leaves(v)
+    else:
+        yield value
+
+
+def _scan_leaf(leaf, pattern, numbers: set[int]) -> str | None:
+    """A number by its whole value, anything else as text."""
+    import math
+    import numpy as np
+    if leaf is None or isinstance(leaf, (bool, np.bool_)):
+        return None
+    if isinstance(leaf, (int, float, np.integer, np.floating)):
+        x = float(leaf)
+        if math.isfinite(x) and x == int(x) and int(x) in numbers:
+            return f"holds held-out mouse {int(x)}"
+        return None
+    if m := pattern.search(_norm(str(leaf))):
+        return f"names held-out mouse {m.group(1)}"
     return None
 
 
