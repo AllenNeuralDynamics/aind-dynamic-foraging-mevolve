@@ -696,3 +696,19 @@ def test_count_tokens_needs_no_max_tokens():
     body = {k: v for k, v in _message().items() if k != "max_tokens"}
     assert proxy.refusal("POST", "/v1/messages/count_tokens", body) is None
     assert proxy.refusal("POST", "/v1/messages", body)
+
+
+# -- study 41: capture what a client sends, from one run ------------------------------------------
+
+def test_a_refusal_records_the_request_shape_not_its_content(box):
+    call, upstream, ledger = box()
+    res = {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": "secret"}]}
+    body = _message(context_management={"edits": []},
+                    system=[{"type": "text", "text": "secret", "cache_control": {"type": "ephemeral"}}],
+                    messages=[{"role": "user", "content": [res, {"type": "search_result", "source": "s"}]}])
+    status, _ = call("POST", "/v1/messages", body, headers={"anthropic-beta": "claude-code-20250219, x-1"})
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert status == 403
+    assert row["fields"] == sorted(body) and row["beta"] == ["claude-code-20250219", "x-1"]
+    assert row["blocks"] == ["search_result", "text", "tool_result"]
+    assert "secret" not in ledger.path.read_text()

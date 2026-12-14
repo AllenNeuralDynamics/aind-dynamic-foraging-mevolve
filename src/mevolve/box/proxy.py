@@ -129,6 +129,28 @@ def _content_refusal(content, allowed=_BLOCKS) -> str | None:
     return None
 
 
+def shape(body, beta: str | None) -> dict:
+    """What a request is made of, without its content: top-level fields, beta values and content-block
+    types (messages, tool results, system). A refused request is recorded with it, so one run of a
+    new client shows everything it would need allowed."""
+    blocks: set[str] = set()
+
+    def walk(content):
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and isinstance(b.get("type"), str):
+                blocks.add(b["type"])
+                if b["type"] == "tool_result":
+                    walk(b.get("content"))
+    if isinstance(body, dict):
+        for m in body.get("messages") or []:
+            if isinstance(m, dict):
+                walk(m.get("content"))
+        walk(body.get("system"))
+    return {"fields": sorted(body) if isinstance(body, dict) else None,
+            "beta": [b.strip() for b in (beta or "").split(",") if b.strip()],
+            "blocks": sorted(blocks)}
+
+
 def refusal(method: str, path: str, body, beta: str | None = None) -> str | None:
     """Return why the request is refused, or None when it may go upstream."""
     if method != "POST" or path not in (PATH,) + FREE_PATHS:
@@ -399,7 +421,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 return self._reply(400, {"error": f"malformed request: {type(e).__name__}"})
             if why:
                 ledger.record({"tag": tag, "model": body.get("model") if isinstance(body, dict) else None,
-                               "status": 403, "refused": why, "cost_usd": 0.0})
+                               "status": 403, "refused": why, **shape(body, beta), "cost_usd": 0.0})
                 return self._reply(403, {"error": why})
             path = self.path                  # exactly one of the allowed paths: nothing else goes on
             headers = {h: self.headers[h] for h in _FORWARD_HEADERS if self.headers.get(h)}
