@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 
 TABLES = (".parquet", ".csv", ".tsv")
-TEXTS = (".md", ".txt", ".json", ".yaml", ".yml")
+TEXTS = (".md", ".txt", ".json", ".yaml", ".yml", ".py", ".R", ".ipynb")
 ID_COLUMNS = ("subject_id", "session_id")
 
 
@@ -38,6 +38,11 @@ def load_lists(path: Path) -> tuple[dict[str, set[str]], set[str]]:
     return allowed, {str(v) for v in spec["forbidden_subject_ids"]}
 
 
+def load_id_free(path: Path) -> list[str]:
+    """Tables the payload's producer declares to hold no mouse or session IDs."""
+    return list(json.loads(Path(path).read_text()).get("id_free_tables", []))
+
+
 def _read_table(path: Path):
     import pandas as pd
     if path.suffix == ".parquet":
@@ -45,8 +50,11 @@ def _read_table(path: Path):
     return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",", dtype=str)
 
 
-def check_payload(root: Path, allowed: dict, forbidden) -> list[str]:
-    """Problems with the payload under ``root``; empty when it holds only allowed mice."""
+def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]:
+    """Problems with the payload under ``root``; empty when it holds only allowed mice.
+
+    A table must have a ``subject_id`` or ``session_id`` column, unless ``id_free`` names it; its
+    other text columns are scanned for held-out mouse IDs too."""
     allowed = {col: {str(v) for v in vals} for col, vals in allowed.items()}
     forbidden = {str(v) for v in forbidden}
     pattern = re.compile(r"(?<![0-9])(" + "|".join(map(re.escape, sorted(forbidden))) + r")(?![0-9])") \
@@ -58,12 +66,22 @@ def check_payload(root: Path, allowed: dict, forbidden) -> list[str]:
             continue                    # the lists name the forbidden mice; the manifest holds hex digests
         if path.suffix in TABLES:
             table = _read_table(path)
+            if not any(c in table.columns for c in ID_COLUMNS) and str(rel) not in id_free:
+                problems.append(f"{rel}: table has no subject_id or session_id column and is not "
+                                "declared id-free")
             for col in ID_COLUMNS:
                 if col in table.columns and col in allowed:
                     extra = sorted({str(v) for v in table[col].dropna()} - allowed[col])
                     if extra:
                         problems.append(f"{rel}: {col} not allowed: {extra[:5]}"
                                         f"{' ...' if len(extra) > 5 else ''} ({len(extra)})")
+            for col in table.columns:
+                if col in ID_COLUMNS or not pattern or table[col].dtype.kind not in "OSUT":
+                    continue
+                for value in table[col].dropna().astype(str).unique():
+                    if m := pattern.search(value):
+                        problems.append(f"{rel}: column {col} names held-out mouse {m.group(1)}")
+                        break
         elif path.suffix in TEXTS:
             if pattern and (m := pattern.search(path.read_text(errors="replace"))):
                 problems.append(f"{rel}: names held-out mouse {m.group(1)}")
@@ -76,9 +94,20 @@ def check_absent(paths) -> list[str]:
     return [f"{p} is visible in the box" for p in paths if os.path.exists(p)]
 
 
+_WANDB_KEY = re.compile(r"^[0-9a-f]{40}$")
+
+
 def check_env() -> list[str]:
-    key = os.environ.get("ANTHROPIC_API_KEY", "")
-    return ["a real API key is in the box's environment"] if key.startswith("sk-ant-") else []
+    """No API key of any kind in the box's environment."""
+    problems = []
+    for name, value in os.environ.items():
+        if "sk-ant-" in value:
+            problems.append(f"an Anthropic key is in the environment ({name})")
+        elif "WANDB" in name.upper() and "KEY" in name.upper() and value:
+            problems.append(f"a W&B key is in the environment ({name})")
+        elif _WANDB_KEY.match(value):
+            problems.append(f"a key-like value is in the environment ({name})")
+    return problems
 
 
 def check_network() -> list[str]:
@@ -114,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     allowed, forbidden = load_lists(a.lists)
     checks = {
-        "payload": check_payload(a.data, allowed, forbidden),
+        "payload": check_payload(a.data, allowed, forbidden, load_id_free(a.lists)),
         "paths": check_absent(a.absent),
         "network": check_network(),
         "relay": check_relay(a.relay),

@@ -35,12 +35,17 @@ UPSTREAM = "https://api.anthropic.com"
 TAG_HEADER = "x-mevolve-tag"
 
 # Dollars per million tokens, from Anthropic's price list as cached on 2026-11-03 (the claude-api
-# skill). Cache writes are priced at 1.25x input (5-minute cache). Check before a large run.
+# skill). Cache writes: 1.25x input for the 5-minute cache, 2x for the 1-hour cache. Check before a
+# large run.
 PRICES = {
-    "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00},
-    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50},
-    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125},
+    "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00,
+                        "cache_write_1h": 8.00},
+    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50,
+                          "cache_write_1h": 4.00},
+    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125,
+                         "cache_write_1h": 0.20},
 }
+FREE_PATHS = ("/v1/messages/count_tokens",)   # allowed and never billed
 
 _FORWARD_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept")
 _REFUSED_SOURCES = ("url", "file")      # the API fetches a url itself; a file reads uploads
@@ -65,13 +70,13 @@ def _asked(body: dict) -> dict:
              "thinking": body.get("thinking"), "effort": oc.get("effort"),
              "format": (oc.get("format") or body.get("output_format") or {}).get("type")}
     return {k: v for k, v in asked.items() if v is not None}
-_REFUSED_KEYS = ("mcp_servers", "container")
+_REFUSED_KEYS = ("mcp_servers", "container", "fallbacks")   # fallbacks: another model could answer
 
 
 def refusal(method: str, path: str, body: dict) -> str | None:
     """Return why the request is refused, or None when it may go upstream."""
-    if (method, urllib.parse.urlsplit(path).path) != ("POST", "/v1/messages"):
-        return f"only POST /v1/messages is allowed, not {method} {path}"
+    if method != "POST" or urllib.parse.urlsplit(path).path not in ("/v1/messages",) + FREE_PATHS:
+        return f"only POST /v1/messages (and count_tokens) is allowed, not {method} {path}"
     for key in _REFUSED_KEYS:
         if key in body:
             return f"'{key}' is not allowed in the box"
@@ -93,12 +98,17 @@ def refusal(method: str, path: str, body: dict) -> str | None:
 
 
 def cost_usd(model: str, usage: dict) -> float:
-    """Dollars for one response's usage."""
+    """Dollars for one response's usage. Cache writes are split by lifetime when the usage says."""
     p = PRICES[model]
+    split = usage.get("cache_creation") or {}
+    if split:
+        writes = (split.get("ephemeral_5m_input_tokens", 0) * p["cache_write"]
+                  + split.get("ephemeral_1h_input_tokens", 0) * p["cache_write_1h"])
+    else:
+        writes = usage.get("cache_creation_input_tokens", 0) * p["cache_write"]
     return (usage.get("input_tokens", 0) * p["input"]
             + usage.get("output_tokens", 0) * p["output"]
-            + usage.get("cache_read_input_tokens", 0) * p["cache_read"]
-            + usage.get("cache_creation_input_tokens", 0) * p["cache_write"]) / 1e6
+            + usage.get("cache_read_input_tokens", 0) * p["cache_read"] + writes) / 1e6
 
 
 class Ledger:
@@ -141,6 +151,8 @@ def _usage_from_sse(text: str) -> dict:
             continue
         if event.get("type") == "message_start":
             usage.update(event.get("message", {}).get("usage", {}))
+            if event.get("message", {}).get("model"):
+                usage["_model"] = event["message"]["model"]
         elif event.get("type") == "message_delta":
             usage.update(event.get("usage", {}))
             if (event.get("delta") or {}).get("stop_reason"):
@@ -201,8 +213,13 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             conn_cls = (http.client.HTTPSConnection if target.scheme == "https"
                         else http.client.HTTPConnection)
             conn = conn_cls(target.netloc, timeout=None)
-            conn.request("POST", self.path, body=raw, headers=headers)
-            resp = conn.getresponse()
+            try:
+                conn.request("POST", self.path, body=raw, headers=headers)
+                resp = conn.getresponse()
+            except OSError as e:
+                ledger.record({"tag": tag, "model": body.get("model"), "status": "error",
+                               "error": f"{type(e).__name__}: {e}", "cost_usd": 0.0})
+                return self._reply(502, {"error": f"upstream unreachable: {type(e).__name__}"})
             self.send_response(resp.status)
             for name, value in resp.getheaders():
                 if name.lower() not in ("connection", "transfer-encoding", "content-length",
@@ -216,16 +233,22 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 seen += chunk
             conn.close()
             text = seen.decode("utf-8", "replace")
+            reply_model = None
             if "text/event-stream" in (resp.getheader("content-type") or ""):
                 usage = _usage_from_sse(text)
                 stop = usage.pop("_stop_reason", None)
+                reply_model = usage.pop("_model", None)
             else:
                 try:
                     reply = json.loads(text)
                     usage, stop = reply.get("usage", {}) or {}, reply.get("stop_reason")
+                    reply_model = reply.get("model")
                 except (json.JSONDecodeError, AttributeError):
                     usage, stop = {}, None
-            model = body["model"]
+            # Bill the model that answered; count_tokens is free.
+            model = reply_model if reply_model in PRICES else body["model"]
+            if urllib.parse.urlsplit(self.path).path in FREE_PATHS:
+                usage = {}
             row = {"tag": tag, "model": model, "status": resp.status,
                    "stream": bool(body.get("stream")), "request": _asked(body),
                    "stop_reason": stop, "usage": usage, "cost_usd": cost_usd(model, usage)}

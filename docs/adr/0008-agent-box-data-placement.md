@@ -1,6 +1,6 @@
 # Agents with a shell run in a box that holds only the data they may see
 
-**Status: accepted (#91).** Han chose Apptainer on the aind nodes after 2026-12-04, in the study 41
+**Status: proposed (#91), for Han to accept.** Han chose Apptainer on the aind nodes after 2026-12-04, in the study 41
 harness session. Study 44 builds the box, and study 41 reuses it (handover, 2026-12-14). This
 replaces the hook guard proposed in ADR 0007 (#88) for agents that have a shell.
 

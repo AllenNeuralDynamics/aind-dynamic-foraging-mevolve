@@ -236,3 +236,46 @@ def test_health_answers_without_upstream(box):
     status, body = call("GET", "/_box/health")
     assert status == 200 and json.loads(body)["ok"] is True
     assert upstream.requests == []
+
+
+# -- review round 1 (study 41 harness session) -------------------------------------------------
+
+def test_fallbacks_are_refused():
+    # A server-side fallback can answer from another model, which the cap would misprice.
+    assert proxy.refusal("POST", "/v1/messages", _message(fallbacks="default"))
+
+
+def test_count_tokens_is_allowed_and_free():
+    assert proxy.refusal("POST", "/v1/messages/count_tokens", _message()) is None
+    assert proxy.refusal("POST", "/v1/messages/batches", _message())
+
+
+def test_one_hour_cache_writes_cost_twice_input():
+    p = proxy.PRICES["claude-opus-5-5"]
+    usage = {"cache_creation_input_tokens": 2_000_000,
+             "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000,
+                                "ephemeral_1h_input_tokens": 1_000_000}}
+    assert proxy.cost_usd("claude-opus-5-5", usage) == pytest.approx(1.25 * p["input"] + 2 * p["input"])
+
+
+def test_upstream_failure_is_recorded(tmp_path):
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0)
+    sock = str(tmp_path / "api.sock")
+    server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream="http://127.0.0.1:9")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn = _UnixConnection(sock)
+    conn.request("POST", "/v1/messages", body=json.dumps(_message()).encode(),
+                 headers={"content-type": "application/json"})
+    assert conn.getresponse().status == 502
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert row["status"] == "error" and row["cost_usd"] == 0.0
+    server.shutdown()
+
+
+def test_reply_model_sets_the_price(box):
+    call, upstream, ledger = box()
+    call("POST", "/v1/messages", {**_message(), "model": "claude-haiku-5-5"})
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    # the fake upstream answers as claude-opus-5-5: the reply's model is what is billed
+    assert row["model"] == "claude-opus-5-5"
+    assert row["cost_usd"] == pytest.approx(proxy.cost_usd("claude-opus-5-5", row["usage"]))

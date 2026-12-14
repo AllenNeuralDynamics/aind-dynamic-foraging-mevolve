@@ -82,3 +82,33 @@ def test_allowed_file_round_trip(tmp_path):
     p.write_text(json.dumps({"allowed": ALLOWED, "forbidden_subject_ids": FORBIDDEN}))
     allowed, forbidden = selftest.load_lists(p)
     assert allowed["subject_id"] == {"111", "112"} and forbidden == {"999", "998"}
+
+
+# -- review round 1 (study 41 harness session) -------------------------------------------------
+
+def test_table_without_id_columns_is_refused_unless_marked(tmp_path):
+    d = _payload(tmp_path, {"t.parquet": pd.DataFrame({"mouse": ["111"], "x": [1]})})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN, id_free=["t.parquet"]) == []
+
+
+def test_forbidden_id_in_another_string_column_fails(tmp_path):
+    d = _payload(tmp_path, {"t.parquet": pd.DataFrame({"subject_id": ["111"], "partner": ["999"]})})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)
+
+
+def test_code_files_are_scanned(tmp_path):
+    d = _payload(tmp_path, {"seed.py": "MICE = ['998']\n"})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)
+    (tmp_path / "ok").mkdir()
+    (tmp_path / "ok" / "seed.py").write_text("def f(x):\n    return x\n")
+    assert selftest.check_payload(tmp_path / "ok", ALLOWED, FORBIDDEN) == []
+
+
+def test_any_key_like_value_in_env_fails(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "box-no-key")
+    monkeypatch.setenv("SOME_TOKEN", "x-sk-ant-oat01-abc")
+    assert selftest.check_env()
+    monkeypatch.delenv("SOME_TOKEN")
+    monkeypatch.setenv("WANDB_API_KEY", "0123456789abcdef0123456789abcdef01234567")
+    assert selftest.check_env()

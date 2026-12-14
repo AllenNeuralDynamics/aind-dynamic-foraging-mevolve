@@ -36,6 +36,8 @@ BOX_ENV = {
     "TMPDIR": "/tmp",                   # bound to OUT/tmp; the image's own /tmp is read-only
     "MPLCONFIGDIR": "/box/out/home/.matplotlib",
     "PYTHONNOUSERSITE": "1",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",   # Claude Code: no telemetry or update checks
+    "DISABLE_AUTOUPDATER": "1",
 }
 
 
@@ -71,13 +73,38 @@ def _ids(tier) -> set[str]:
     return {str(s) for s in tier}
 
 
+def check_config(cfg: dict) -> None:
+    """A run must name its tier file, or say explicitly that its data have no tiers."""
+    if "tiers" not in cfg and not cfg.get("untiered"):
+        raise ValueError("the run config names no tiers; add 'tiers', or 'untiered': true")
+
+
+def check_partition(spec: dict, freeze: dict) -> None:
+    """The tier file belongs to this data freeze, and its tiers split each freeze pool exactly."""
+    import pandas as pd
+    fdir = Path(freeze["dir"])
+    digest = _sha256(fdir / "manifest.json")
+    if not digest == freeze["manifest_sha256"] == spec.get("freeze_manifest_sha256"):
+        raise ValueError("the tier file, the run config and the data freeze name different freeze manifests")
+    sessions = pd.read_parquet(fdir / "sessions.parquet", columns=["subject_id", "pool"])
+    for pool, tier_names in freeze["pools"].items():
+        mice = {str(s) for s in sessions.loc[sessions.pool == pool, "subject_id"]}
+        tiers = [_ids(spec[t]) for t in tier_names]
+        union = set().union(*tiers)
+        if union != mice or sum(map(len, tiers)) != len(union):
+            raise ValueError(f"tiers {tier_names} do not split freeze pool '{pool}' exactly")
+
+
 def check_tiers(payload: Path, tiers: dict) -> None:
     """Refuse a payload whose allowed mice are not exactly the allowed tier of the tier file, or
-    whose forbidden list misses a mouse of the other tiers. Independent of the payload's producer."""
+    whose forbidden list misses a mouse of the other tiers. Independent of the payload's producer.
+    With ``tiers["freeze"]``, also check that the tiers split the data freeze's pools exactly."""
     path = Path(tiers["file"])
     if _sha256(path) != tiers["sha256"]:
         raise ValueError(f"tier file differs from the run config's sha256: {path}")
     spec = json.loads(path.read_text())
+    if "freeze" in tiers:
+        check_partition(spec, tiers["freeze"])
     lists = json.loads((Path(payload) / "box_lists.json").read_text())
     allowed = {str(s) for s in lists["allowed"]["subject_id"]}
     if allowed != _ids(spec[tiers["allowed"]]):
@@ -93,7 +120,9 @@ def sbatch_script(cfg: dict) -> str:
     out = Path(cfg["run_dir"]) / "out"
     host = Path(cfg["run_dir"]) / "host"
     s = cfg["slurm"]
-    env = {**BOX_ENV, **cfg.get("env", {}), "BOX_ABSENT": " ".join(cfg.get("absent", ["/allen"]))}
+    absent = cfg.get("absent") or ["/allen", str(Path.home()),
+                                   str(Path(cfg["key_file"]).expanduser().parent)]
+    env = {**BOX_ENV, **cfg.get("env", {}), "BOX_ABSENT": " ".join(absent)}
     env_flag = ",".join(f"{k}={v}" for k, v in env.items())
     program = " ".join(shlex.quote(str(a)) for a in cfg["program"])
     q = shlex.quote
@@ -131,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     cfg = json.loads(a.config.read_text())
+    check_config(cfg)
     manifest = verify_payload(Path(cfg["payload"]))
     if "tiers" in cfg:
         check_tiers(Path(cfg["payload"]), cfg["tiers"])

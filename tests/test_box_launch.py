@@ -109,3 +109,73 @@ def test_program_arguments_are_quoted(tmp_path):
     cfg["program"] = ["auto-discovery", "--intent", "mice are the unit; don't pool"]
     script = launch.sbatch_script(cfg)
     assert "'mice are the unit; don'\"'\"'t pool'" in script
+
+
+# -- review round 1 (study 41 harness session) -------------------------------------------------
+
+def _freeze(tmp_path, train=("111", "999"), heldout=("998",)):
+    import pandas as pd
+    f = tmp_path / "freeze"
+    f.mkdir()
+    rows = [{"subject_id": s, "pool": "train"} for s in train] + \
+           [{"subject_id": s, "pool": "heldout"} for s in heldout]
+    pd.DataFrame(rows).to_parquet(f / "sessions.parquet")
+    (f / "manifest.json").write_text("{}")
+    return f
+
+
+def _tiers_with_freeze(tmp_path, freeze, test=("998",)):
+    t = _tiers(tmp_path)
+    spec = json.loads(Path(t["file"]).read_text())
+    spec["test"] = list(test)
+    spec["freeze_manifest_sha256"] = hashlib.sha256((freeze / "manifest.json").read_bytes()).hexdigest()
+    Path(t["file"]).write_text(json.dumps(spec))
+    t["sha256"] = hashlib.sha256(Path(t["file"]).read_bytes()).hexdigest()
+    t["freeze"] = {"dir": str(freeze), "manifest_sha256": spec["freeze_manifest_sha256"],
+                   "pools": {"train": ["discovery", "confirmation", "excluded"], "heldout": ["test"]}}
+    return t
+
+
+def _good_lists(d):
+    (d / "box_lists.json").write_text(json.dumps(
+        {"allowed": {"subject_id": ["111"]}, "forbidden_subject_ids": ["999", "998"]}))
+
+
+def test_tiers_must_split_the_freeze_pools_exactly(tmp_path):
+    d = _payload(tmp_path)
+    _good_lists(d)
+    freeze = _freeze(tmp_path)
+    launch.check_tiers(d, _tiers_with_freeze(tmp_path, freeze))
+    # a tier file that moves the test mouse into discovery's place fails the partition
+    bad = _tiers_with_freeze(tmp_path, freeze, test=("111",))
+    with pytest.raises(ValueError, match="pool"):
+        launch.check_tiers(d, bad)
+
+
+def test_tier_file_must_name_this_freeze(tmp_path):
+    d = _payload(tmp_path)
+    _good_lists(d)
+    t = _tiers_with_freeze(tmp_path, _freeze(tmp_path))
+    t["freeze"]["manifest_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="freeze"):
+        launch.check_tiers(d, t)
+
+
+def test_tiers_are_required_unless_untiered(tmp_path):
+    cfg = _config(tmp_path, _payload(tmp_path))
+    with pytest.raises(ValueError, match="tiers"):
+        launch.check_config(cfg)
+    launch.check_config({**cfg, "untiered": True})
+
+
+def test_default_absent_paths_include_home_and_key_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", "/home/someone")
+    cfg = _config(tmp_path, _payload(tmp_path))
+    cfg.pop("absent")
+    script = launch.sbatch_script(cfg)
+    assert "BOX_ABSENT=/allen /home/someone " + str(tmp_path) in script
+
+
+def test_claude_code_quiet_flags_are_set(tmp_path):
+    script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
+    assert "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" in script and "DISABLE_AUTOUPDATER=1" in script
