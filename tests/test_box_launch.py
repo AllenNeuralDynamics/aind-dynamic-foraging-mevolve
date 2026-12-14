@@ -315,7 +315,7 @@ def test_reused_output_is_refused(tmp_path):
     (tmp_path / "run.json").write_text(json.dumps(cfg))
     assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0     # a fresh run dir is fine
     assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0     # so is a dry run's empty out/
-    (tmp_path / "run" / "out" / "results").mkdir()
+    (tmp_path / "run" / "out" / "results").mkdir(parents=True)
     (tmp_path / "run" / "out" / "results" / "scores.csv").write_text("subject_id,score\n999,0.9\n")
     with pytest.raises(ValueError, match="not empty"):
         launch.main([str(tmp_path / "run.json"), "--dry-run"])
@@ -368,11 +368,14 @@ def test_the_job_scans_the_payload_on_the_host(tmp_path):
         launch.recheck(rec, d)
 
 
-def test_the_box_never_holds_the_forbidden_list(tmp_path):
+def test_the_box_never_holds_the_forbidden_list(tmp_path, monkeypatch):
+    real = launch.subprocess.run
+    monkeypatch.setattr(launch.subprocess, "run",
+                        lambda args, **kw: real(["echo", "123"] if args[0] == "sbatch" else args, **kw))
     d = _payload(tmp_path)
     cfg = {**_config(tmp_path, d), "untiered": True}
     (tmp_path / "run.json").write_text(json.dumps(cfg))
-    assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0
+    assert launch.main([str(tmp_path / "run.json")]) == 0
     host = tmp_path / "run" / "host"
     assert launch.main(["--recheck", str(host / "launch.json"), "--payload", str(d)]) == 0
     assert not (d / "box_lists.json").exists()            # the staged copy loses the list
@@ -459,3 +462,15 @@ def test_the_run_cap_must_be_a_positive_finite_number(tmp_path, cap):
            "cap_usd": float(cap) if cap in ("nan", "inf") else cap}
     with pytest.raises(ValueError, match="cap_usd"):
         launch.check_config(cfg)
+
+
+
+# -- Copilot round 11 ---------------------------------------------------------------------------
+
+def test_a_dry_run_writes_nothing(tmp_path, capsys):
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True}
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0
+    assert not (tmp_path / "run").exists()                # no record a queued job could read
+    out = capsys.readouterr().out
+    assert "apptainer exec" in out and "payload_manifest_sha256" in out

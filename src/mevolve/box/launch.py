@@ -296,25 +296,24 @@ def main(argv: list[str] | None = None) -> int:
     cfg = json.loads(a.config.read_text())
     check_config(cfg)
     cfg["payload"] = str(Path(cfg["payload"]).resolve())   # a symlinked root names its target once
-    if a.dry_run and (Path(cfg["run_dir"]) / "host" / "claim.json").exists():
-        raise ValueError(f"{cfg['run_dir']} was already claimed by a launch: a dry run would "
-                         "overwrite the record its job re-checks against")
+    if (Path(cfg["run_dir"]) / "host" / "claim.json").exists():
+        raise ValueError(f"{cfg['run_dir']} was already claimed by a launch: use a new run_dir")
     check_fresh_out(cfg["run_dir"])
     manifest = verify_payload(Path(cfg["payload"]))
     if "tiers" in cfg:
         check_tiers(Path(cfg["payload"]), cfg["tiers"])
-    if not a.dry_run:
-        claim(cfg["run_dir"])
+    rec = json.dumps({**record(cfg), "payload_files": len(manifest["files"])}, indent=1)
+    if a.dry_run:                         # print only: a preview writes nothing a job could read
+        print(rec)
+        print(sbatch_script(cfg))
+        return 0
+    claim(cfg["run_dir"])
     host = Path(cfg["run_dir"]) / "host"
     for d in (host, Path(cfg["run_dir"]) / "out"):
         d.mkdir(parents=True, exist_ok=True)
-    (host / "launch.json").write_text(json.dumps({**record(cfg), "payload_files": len(manifest["files"])},
-                                                 indent=1))
+    (host / "launch.json").write_text(rec)
     script = host / "box.sbatch"
     script.write_text(sbatch_script(cfg))
-    if a.dry_run:
-        print(script.read_text())
-        return 0
     log = Path(cfg.get("log_dir", "~/logfile")).expanduser() / f"box-{cfg['name']}-%j.log"
     res = subprocess.run(["sbatch", "--parsable", f"--output={log}", f"--error={log}", str(script)],
                          capture_output=True, text=True)

@@ -63,7 +63,8 @@ def _read_table(path: Path):
 
 
 def _parquet_metadata(path: Path) -> str:
-    """The key-value metadata of a Parquet file and of its fields, nested ones included, as text. The serialised Arrow
+    """The names and key-value metadata of a Parquet file's fields, nested ones included, and the
+    file's own metadata, as text. The serialised Arrow
     schema is left out: its field names and metadata are read from the schema itself."""
     import pyarrow.parquet as pq
 
@@ -71,10 +72,24 @@ def _parquet_metadata(path: Path) -> str:
         yield field
         for i in range(field.type.num_fields):
             yield from fields(field.type.field(i))
-    stores = [pq.read_metadata(path).metadata] + [f.metadata for top in pq.read_schema(path)
-                                                  for f in fields(top)]
-    return _norm("\n".join(x.decode("utf-8", "replace") for md in stores for k, v in (md or {}).items()
-                           if k != b"ARROW:schema" for x in (k, v)))
+    every = [f for top in pq.read_schema(path) for f in fields(top)]
+    stores = [pq.read_metadata(path).metadata] + [f.metadata for f in every]
+    return _norm("\n".join([f.name for f in every]
+                           + [x.decode("utf-8", "replace") for md in stores for k, v in (md or {}).items()
+                              if k != b"ARROW:schema" for x in (k, v)]))
+
+
+def _strict_json(text: str):
+    """JSON that refuses duplicate keys (a parser keeps only the last, a reader may see the first)
+    and NaN or Infinity."""
+    def pairs(items):
+        if len({k for k, _ in items}) != len(items):
+            raise ValueError("duplicate keys")
+        return dict(items)
+
+    def constant(name):
+        raise ValueError(f"{name} is not JSON")
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
 
 
 def _pattern(forbidden):
@@ -106,9 +121,9 @@ def check_control_files(root: Path, forbidden=()) -> list[str]:
         if not path.is_file():
             continue
         try:
-            spec = json.loads(path.read_text())
-        except ValueError:
-            problems.append(f"{name}: control file is not JSON")
+            spec = _strict_json(path.read_text())
+        except ValueError as e:
+            problems.append(f"{name}: control file is not plain JSON ({e})")
             continue
         if not isinstance(spec, dict) or not required <= set(spec) <= required | optional:
             problems.append(f"{name}: control file must have fields {sorted(required)}, and may have "
@@ -172,7 +187,11 @@ def _numbers(series) -> set[int]:
 
 
 def _scan_values(rel, name: str, series, pattern, numbers: set[int]) -> str | None:
-    """A problem if the values of a column (or of the index) name a held-out mouse."""
+    """A problem if the values of a column (or of the index) name a held-out mouse. A categorical
+    column is scanned by its categories, which keep labels no row uses any more."""
+    import pandas as pd
+    if hasattr(series, "cat"):           # every category, used or not
+        series = pd.Series(series.cat.categories)
     kind = series.dtype.kind
     if kind in "iuf":
         if hit := sorted(_numbers(series) & numbers):
@@ -207,7 +226,7 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
         if path.is_dir():
             continue
         if path.suffix == ".parquet" and pattern and (m := pattern.search(_parquet_metadata(path))):
-            problems.append(f"{rel}: Parquet metadata names held-out mouse {m.group(1)}")
+            problems.append(f"{rel}: Parquet schema or metadata names held-out mouse {m.group(1)}")
         if path.suffix in TABLES:
             table = _read_table(path)
             ids = [c for c in ID_COLUMNS if c in table.columns]
@@ -220,7 +239,10 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
                 if col in table.columns and col not in allowed:
                     problems.append(f"{rel}: has a {col} column but the payload lists no allowed {col}")
                 elif col in table.columns:
-                    extra = sorted({str(v) for v in table[col].dropna()} - allowed[col])
+                    values = table[col].dropna()
+                    if isinstance(table[col].dtype, pd.CategoricalDtype):
+                        values = pd.Series(table[col].cat.categories)     # used or not
+                    extra = sorted({str(v) for v in values} - allowed[col])
                     if extra:
                         problems.append(f"{rel}: {col} not allowed: {extra[:5]}"
                                         f"{' ...' if len(extra) > 5 else ''} ({len(extra)})")

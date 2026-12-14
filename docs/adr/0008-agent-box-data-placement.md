@@ -12,7 +12,9 @@ in an Apptainer box whose only data are the files it may see.
 
 Trust: the program in the box is **untrusted** (it runs code an LLM wrote), so the proxy and the box
 must hold against anything it sends. The payload's producer is **trusted but fallible**, so the
-payload is checked independently of it.
+payload is checked independently of it. The scan targets a producer's mistakes, including data a
+file format keeps after the producer thinks it was dropped (unused categories, schema metadata). A
+file crafted to evade the scan is out of scope: producers are this project's own reviewed code.
 
 | Layer | What it does |
 |---|---|

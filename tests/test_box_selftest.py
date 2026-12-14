@@ -259,3 +259,32 @@ def test_nested_field_metadata_is_scanned(tmp_path, kind):
     table = pa.table({"subject_id": pa.array(["111"]), "x": pa.array(value, type=t)})
     pq.write_table(table, tmp_path / "t.parquet")
     assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+# -- Copilot round 11 ---------------------------------------------------------------------------
+
+def test_nested_field_names_are_scanned(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    t = pa.struct([pa.field("999_score_0.91", pa.float64())])
+    table = pa.table({"subject_id": pa.array(["111"]), "x": pa.array([None], type=t)})
+    pq.write_table(table, tmp_path / "t.parquet")
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+def test_duplicate_keys_in_control_files_fail(tmp_path):
+    d = _control(tmp_path)
+    (d / "manifest.json").write_text('{"files": {"mice.parquet": "' + "a" * 64 + '"}, '
+                                     '"tier": "999 scored 0.91", "tier": "discovery"}')
+    problems = selftest.check_payload(d, ALLOWED, FORBIDDEN)
+    assert problems and "control" in problems[0]
+
+
+@pytest.mark.parametrize("col", ["subject_id", "group"])
+def test_unused_categories_are_scanned(tmp_path, col):
+    # filtering a categorical column keeps every category, used or not
+    values = pd.Categorical(["111"], categories=["111", "999"])
+    df = pd.DataFrame({"subject_id": values if col == "subject_id" else ["111"],
+                       **({"group": values} if col == "group" else {})})
+    df.to_parquet(tmp_path / "t.parquet")
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
