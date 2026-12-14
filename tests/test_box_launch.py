@@ -543,3 +543,21 @@ def test_inherited_apptainer_controls_are_cleared(tmp_path):
                               "APPTAINERENV_Y": "2", "APPTAINER_CACHEDIR": "/c"},
                          capture_output=True, text=True).stdout.split()
     assert out == ["cleared", "cleared", "cleared", "/c"]
+
+
+def test_the_job_stops_the_program_at_the_cap(tmp_path):
+    # AutoDiscovery retries a capped request until the time limit; the job ends it instead
+    import subprocess
+    import time
+    script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
+    stop = tmp_path / "run" / "host" / "cap_reached"
+    assert f"--stop-file {stop}" in script
+    watch = launch.watch_cap(stop)
+    assert watch in script and script.index("apptainer exec") < script.index(watch)
+    stop.parent.mkdir(parents=True)
+    threading_start = time.monotonic()
+    proc = subprocess.Popen(["bash", "-c", f"sleep 120 & BOX=$!\n{watch}\nwait $BOX || true"])
+    time.sleep(1)
+    stop.touch()
+    proc.wait(timeout=30)
+    assert time.monotonic() - threading_start < 30

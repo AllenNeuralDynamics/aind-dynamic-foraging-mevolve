@@ -238,6 +238,21 @@ def seal(payload: Path) -> None:
     (Path(payload) / "box_lists.json").unlink()
 
 
+def watch_cap(stop: Path) -> str:
+    """Bash that stops the box once the proxy marks the cap spent. AutoDiscovery would otherwise
+    retry its refused requests until the Slurm time limit, holding the node."""
+    return f"""while kill -0 $BOX 2>/dev/null; do
+  if [ -e {shlex.quote(str(stop))} ]; then
+    echo "[box] dollar cap reached: stopping the program" >&2
+    kill -TERM $BOX 2>/dev/null || true
+    for _ in $(seq 20); do kill -0 $BOX 2>/dev/null || break; sleep 1; done
+    kill -KILL $BOX 2>/dev/null || true
+    break
+  fi
+  sleep 5
+done"""
+
+
 def sbatch_script(cfg: dict) -> str:
     """The sbatch script for one box run. ``cfg`` is the run config (see the module doc)."""
     out = Path(cfg["run_dir"]) / "out"
@@ -271,7 +286,8 @@ cp --no-preserve=mode,ownership {q(str(cfg['image']))} "$STAGE/image.sif"
 {q(py)} {q(str(CODE / 'launch.py'))} --recheck {q(str(host / 'launch.json'))} --payload "$STAGE/payload" \\
   --image "$STAGE/image.sif"
 {q(py)} {q(str(CODE / 'proxy.py'))} --socket "$SOCK/api.sock" --key-file {q(str(cfg['key_file']))} \\
-  --ledger {q(str(host / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} > {q(str(host / 'proxy.log'))} 2>&1 &
+  --ledger {q(str(host / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} \\
+  --stop-file {q(str(host / 'cap_reached'))} > {q(str(host / 'proxy.log'))} 2>&1 &
 PROXY=$!
 trap 'kill $PROXY 2>/dev/null || true; wait $PROXY 2>/dev/null || true; rm -rf "$SOCK" "$STAGE"' EXIT
 mkdir "$STAGE/tmp"
@@ -287,7 +303,10 @@ apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none 
   --bind "$STAGE/tmp":/tmp \\
   --env {q(env_flag)} \\
   "$STAGE/image.sif" \\
-  /bin/bash /box/code/inbox.sh {program}
+  /bin/bash /box/code/inbox.sh {program} &
+BOX=$!
+{watch_cap(host / 'cap_reached')}
+wait $BOX
 """
 
 

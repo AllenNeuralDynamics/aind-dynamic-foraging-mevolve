@@ -282,8 +282,9 @@ class Ledger:
     the way, it waits for them to settle; when even settled spend leaves no room, it is refused.
     """
 
-    def __init__(self, path: Path, cap_usd: float):
+    def __init__(self, path: Path, cap_usd: float, stop_file: Path | None = None):
         self.path = Path(path)
+        self.stop_file = Path(stop_file) if stop_file else None   # marked when the cap is spent
         self.cap_usd = float(cap_usd)
         if not math.isfinite(self.cap_usd) or self.cap_usd < 0:   # NaN would compare False: no cap
             raise ValueError(f"the dollar cap must be a finite amount of 0 or more, not {cap_usd!r}")
@@ -314,6 +315,8 @@ class Ledger:
         with self._lock:
             while self.total + upper_usd > self.cap_usd:
                 if self.total - sum(self._open.values()) + upper_usd > self.cap_usd:
+                    if self.stop_file:            # no request of this size can ever fit: the run is over
+                        self.stop_file.touch()
                     raise CapRefused(f"dollar cap reached: {self.total:.4f} of {self.cap_usd} USD spent "
                                      f"or reserved, and this request may cost up to {upper_usd:.4f}")
                 if (left := deadline - time.monotonic()) <= 0:
@@ -379,6 +382,8 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
+            if getattr(self, "ledger", None):
+                self.ledger.record({"status": 503, "refused": "too many open connections", "cost_usd": 0.0})
             try:
                 request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
             except OSError:
@@ -425,7 +430,16 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 self._reply(200, {"ok": True, "spent_or_reserved_usd": round(ledger.total, 6),
                                   "cap_usd": ledger.cap_usd})
             else:
+                ledger.record({"status": 403, "refused": f"GET {self.path}", "cost_usd": 0.0})
                 self._reply(403, {"error": f"only POST {PATH} is allowed, not GET {self.path}"})
+
+        def _refuse_method(self):
+            ledger.record({"status": 405, "refused": f"{self.command} {self.path}", "cost_usd": 0.0})
+            self.send_response(405)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _refuse_method
 
         def do_POST(self):
             tag = self.headers.get(TAG_HEADER)
@@ -595,6 +609,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
     if os.path.exists(socket_path):
         os.unlink(socket_path)
     server = _Server(socket_path, Handler)
+    server.ledger = ledger
     os.chmod(socket_path, 0o600)
     return server
 
@@ -606,9 +621,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--ledger", required=True, type=Path)
     ap.add_argument("--cap-usd", required=True, type=float)
     ap.add_argument("--upstream", default=UPSTREAM)
+    ap.add_argument("--stop-file", type=Path, help="marked when the cap is spent; the job then stops the box")
     a = ap.parse_args(argv)
     key = a.key_file.read_text().strip()
-    server = make_server(a.socket, key=key, ledger=Ledger(a.ledger, a.cap_usd), upstream=a.upstream)
+    server = make_server(a.socket, key=key, ledger=Ledger(a.ledger, a.cap_usd, a.stop_file), upstream=a.upstream)
     # On SIGTERM stop taking requests; a reply still in flight keeps its reservation in the ledger.
     signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     print(f"[proxy] listening on {a.socket}; cap {a.cap_usd} USD", flush=True)

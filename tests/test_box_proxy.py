@@ -802,3 +802,42 @@ def test_a_box_that_stops_reading_does_not_hold_its_reservation(tmp_path, monkey
     s.close()
     server.shutdown()
     up.shutdown()
+
+
+# -- Copilot round 22 (summary) -----------------------------------------------------------------
+
+def test_every_refusal_is_on_record(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "MAX_HANDLERS", 1)
+    up = _Upstream()
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10)
+    sock = str(tmp_path / "api.sock")
+    server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream=up.url)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for method, path in (("GET", "/v1/models"), ("PUT", "/v1/messages"), ("DELETE", "/v1/files/x")):
+        conn = _UnixConnection(sock)
+        conn.request(method, path)
+        assert conn.getresponse().status in (403, 405)
+    idle = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    idle.connect(sock)                                     # holds the one handler
+    threading.Event().wait(0.3)
+    conn = _UnixConnection(sock)
+    conn.request("POST", "/v1/messages", body=b"{}")
+    assert conn.getresponse().status == 503
+    rows = [json.loads(x) for x in ledger.path.read_text().splitlines()]
+    assert [r["status"] for r in rows] == [403, 405, 405, 503]
+    idle.close()
+    server.shutdown()
+    up.close()
+
+
+def test_a_final_cap_refusal_leaves_a_stop_mark(tmp_path, box):
+    stop = tmp_path / "cap_reached"
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0, stop_file=stop)
+    rid = ledger.reserve({}, 0.9)
+    with pytest.raises(proxy.CapRefused):
+        ledger.reserve({}, 0.5, wait_s=0.1)                # busy: replies in flight hold the cap
+    assert not stop.exists()
+    ledger.settle(rid, {}, 0.8)
+    with pytest.raises(proxy.CapRefused):
+        ledger.reserve({}, 0.5)                            # could never fit: the run is over
+    assert stop.exists()
