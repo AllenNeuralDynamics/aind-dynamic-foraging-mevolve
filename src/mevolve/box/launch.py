@@ -185,7 +185,7 @@ chmod -R u+rwX,go-rwx "$STAGE/payload"
 {q(py)} {q(str(CODE / 'proxy.py'))} --socket "$SOCK/api.sock" --key-file {q(str(cfg['key_file']))} \\
   --ledger {q(str(host / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} > {q(str(host / 'proxy.log'))} 2>&1 &
 PROXY=$!
-trap 'kill $PROXY 2>/dev/null; rm -rf "$SOCK" "$STAGE"' EXIT
+trap 'kill $PROXY 2>/dev/null; wait $PROXY 2>/dev/null; rm -rf "$SOCK" "$STAGE"' EXIT
 mkdir -p {q(str(out / 'tmp'))}
 for _ in $(seq 50); do [ -S "$SOCK/api.sock" ] && break; sleep 0.2; done
 apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none \\

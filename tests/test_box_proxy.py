@@ -193,9 +193,10 @@ def test_key_is_injected_and_client_key_is_dropped(box):
     assert sent["x-api-key"] == KEY
     assert "x-mevolve-tag" not in sent
     row = json.loads((ledger.path).read_text().splitlines()[-1])
-    assert row["tag"] == "run1/ep3"
+    assert row["kind"] == "settle" and row["tag"] == "run1/ep3"
     assert row["usage"]["input_tokens"] == 1000 and row["usage"]["output_tokens"] == 500
-    assert row["cost_usd"] == pytest.approx(proxy.cost_usd("claude-opus-5-5", row["usage"]))
+    assert row["actual_usd"] == pytest.approx(proxy.cost_usd("claude-opus-5-5", row["usage"]))
+    assert ledger.total == pytest.approx(row["actual_usd"])     # reservation fully settled
 
 
 def test_ledger_records_what_was_asked_and_how_it_ended(box):
@@ -268,7 +269,7 @@ def test_upstream_failure_is_recorded(tmp_path):
                  headers={"content-type": "application/json"})
     assert conn.getresponse().status == 502
     row = json.loads(ledger.path.read_text().splitlines()[-1])
-    assert row["status"] == "error" and row["cost_usd"] == 0.0
+    assert row["status"] == "error" and row["actual_usd"] == 0.0 and ledger.total == pytest.approx(0)
     server.shutdown()
 
 
@@ -278,7 +279,7 @@ def test_reply_model_sets_the_price(box):
     row = json.loads(ledger.path.read_text().splitlines()[-1])
     # the fake upstream answers as claude-opus-5-5: the reply's model is what is billed
     assert row["model"] == "claude-opus-5-5"
-    assert row["cost_usd"] == pytest.approx(proxy.cost_usd("claude-opus-5-5", row["usage"]))
+    assert row["actual_usd"] == pytest.approx(proxy.cost_usd("claude-opus-5-5", row["usage"]))
 
 
 def test_reply_is_priced_even_if_the_box_hangs_up(tmp_path):
@@ -343,7 +344,83 @@ def test_interrupted_reply_is_billed_at_an_upper_bound(tmp_path):
         threading.Event().wait(0.05)
     row = json.loads(ledger.path.read_text().splitlines()[-1])
     assert row["interrupted"] is True and row["cost_upper_bound"] is True
-    assert row["cost_usd"] == pytest.approx(proxy.cost_usd(
+    assert row["actual_usd"] == pytest.approx(proxy.cost_usd(
         "claude-opus-5-5", {"input_tokens": 1000, "output_tokens": 100}))
     server.shutdown()
     up.shutdown()
+
+
+# -- Copilot round 3 ----------------------------------------------------------------------------
+
+def test_a_reservation_survives_a_dead_proxy(tmp_path):
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10)
+    ledger.reserve({"model": "claude-opus-5-5"}, 2.5)
+    # the proxy dies before settling; a new one re-reads the record
+    assert proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10).total == pytest.approx(2.5)
+
+
+def _upstream_sending(raw_reply: bytes):
+    """A fake upstream that writes ``raw_reply`` (status line, headers, body) and hangs up."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.wfile.write(raw_reply)
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+        def log_message(self, *args):
+            pass
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    return up
+
+
+def _call_through(tmp_path, up, path="/v1/messages", body=None):
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10)
+    sock = str(tmp_path / "api.sock")
+    server = proxy.make_server(sock, key=KEY, ledger=ledger,
+                               upstream=f"http://127.0.0.1:{up.server_address[1]}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn = _UnixConnection(sock)
+    conn.request("POST", path, body=json.dumps(body or _message()).encode(),
+                 headers={"content-type": "application/json"})
+    try:
+        conn.getresponse().read()
+    except (http.client.HTTPException, OSError):
+        pass
+    for _ in range(100):
+        rows = [json.loads(x) for x in ledger.path.read_text().splitlines()] if ledger.path.exists() else []
+        if any(r.get("kind") != "reserve" for r in rows):
+            break
+        threading.Event().wait(0.05)
+    server.shutdown()
+    up.shutdown()
+    return ledger, rows[-1]
+
+
+def test_a_reply_short_of_its_length_is_billed_at_the_upper_bound(tmp_path):
+    body = b'{"model": "claude-opus-5-5", "usage": {"input_tokens'
+    up = _upstream_sending(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                           b"Content-Length: 1000\r\n\r\n" + body)
+    ledger, row = _call_through(tmp_path, up)
+    assert row["interrupted"] is True
+    assert row["actual_usd"] == pytest.approx(proxy.upper_bound_usd(_message(), json.dumps(_message()).encode()))
+
+
+def test_a_stream_without_message_stop_is_billed_at_the_upper_bound(tmp_path):
+    start = json.dumps({"type": "message_start", "message": {"model": "claude-opus-5-5",
+                        "usage": {"input_tokens": 1000, "output_tokens": 1}}})
+    err = json.dumps({"type": "error", "error": {"type": "overloaded_error"}})
+    up = _upstream_sending(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                           + f"event: message_start\ndata: {start}\n\nevent: error\ndata: {err}\n\n".encode())
+    ledger, row = _call_through(tmp_path, up, body=_message(stream=True))
+    assert row["interrupted"] is True
+    assert row["actual_usd"] == pytest.approx(proxy.cost_usd(
+        "claude-opus-5-5", {"input_tokens": 1000, "output_tokens": 100}))
+
+
+def test_free_calls_are_never_billed_even_when_broken_off(tmp_path):
+    up = _upstream_sending(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                           b"Content-Length: 1000\r\n\r\n{")
+    ledger, row = _call_through(tmp_path, up, path="/v1/messages/count_tokens")
+    assert row["cost_usd"] == 0.0 and ledger.total == 0.0

@@ -257,3 +257,8 @@ def test_allowed_sessions_must_belong_to_allowed_mice(tmp_path):
     (d / "box_lists.json").write_text(json.dumps(lists))
     with pytest.raises(ValueError, match="session"):
         launch.check_tiers(d, t)
+
+
+def test_the_job_waits_for_the_proxy_before_cleaning_up(tmp_path):
+    script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
+    assert "kill $PROXY 2>/dev/null; wait $PROXY" in script

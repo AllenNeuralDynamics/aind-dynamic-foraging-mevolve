@@ -6,8 +6,10 @@ into the box. The proxy:
 - holds the API key; the box never sees it, and the key it sends is dropped;
 - forwards only ``POST /v1/messages``, and refuses typed (Anthropic-defined or server-side) tools,
   MCP servers, containers and skills, so the model cannot fetch data the box does not hold;
-- prices every response and stops the run at one dollar cap (``Ledger``). The cap is checked before
-  each request, so requests already in flight can take the total a little past it;
+- reserves an upper-bound charge before each paid request and settles it when the reply ends
+  (``Ledger``), so the record never shows less than was spent, even if the proxy is killed; an
+  incomplete reply (broken off, short of its length, a stream without message_stop) is billed at
+  the upper bound; the run stops at one dollar cap, checked before each request;
 - refuses ``url`` and ``file`` content sources (the API would fetch them itself);
 - logs, per request, the fields that decide cost and behaviour (max_tokens, temperature,
   thinking, effort, output format) and the reply's stop reason;
@@ -25,10 +27,12 @@ import http.client
 import http.server
 import json
 import os
+import signal
 import socketserver
 import threading
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 
 UPSTREAM = "https://api.anthropic.com"
@@ -114,13 +118,19 @@ def cost_usd(model: str, usage: dict) -> float:
 class Ledger:
     """Append-only record of every request, and the run's dollar cap.
 
-    One JSON line per request. The total is re-read at start, so a restarted proxy keeps counting.
+    A paid request is **reserved** before it goes upstream, at an upper bound, and **settled** when
+    its reply ends: the settle row carries the difference (``cost_usd``) and the real charge
+    (``actual_usd``). ``total`` is the sum of every row, so it never shows less than was spent: a
+    reservation the proxy did not live to settle stays in it, also after a restart (the file is
+    re-read). The cap is checked against ``total`` minus the reservations this process still has
+    open, so replies in flight can take spend a little past the cap.
     """
 
     def __init__(self, path: Path, cap_usd: float):
         self.path = Path(path)
         self.cap_usd = float(cap_usd)
         self._lock = threading.Lock()
+        self._open: dict[str, float] = {}
         self.total = 0.0
         if self.path.exists():
             for line in self.path.read_text().splitlines():
@@ -128,7 +138,7 @@ class Ledger:
                     self.total += json.loads(line).get("cost_usd", 0.0)
 
     def allows(self) -> bool:
-        return self.total < self.cap_usd
+        return self.total - sum(self._open.values()) < self.cap_usd
 
     def record(self, row: dict) -> None:
         with self._lock:
@@ -136,12 +146,30 @@ class Ledger:
             with self.path.open("a") as f:
                 f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **row,
                                     "total_usd": round(self.total, 6)}) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+
+    def reserve(self, row: dict, upper_usd: float) -> str:
+        """Record an upper-bound charge before a paid request goes upstream; return its id."""
+        rid = uuid.uuid4().hex
+        self.record({"kind": "reserve", "id": rid, **row, "cost_usd": upper_usd})
+        with self._lock:
+            self._open[rid] = upper_usd
+        return rid
+
+    def settle(self, rid: str, row: dict, actual_usd: float) -> None:
+        """Replace a reservation by the real charge."""
+        with self._lock:
+            upper = self._open.pop(rid)
+        self.record({"kind": "settle", "id": rid, **row, "actual_usd": actual_usd,
+                     "cost_usd": actual_usd - upper})
 
 
 def _usage_from_sse(text: str) -> dict:
     """Usage of a streamed answer: input counts from message_start, output from message_delta.
-    The stop reason, from message_delta, is returned under ``_stop_reason``."""
-    usage: dict = {}
+    The stop reason, from message_delta, is returned under ``_stop_reason``; ``_complete`` says
+    whether the stream reached message_stop without an error event."""
+    usage: dict = {"_complete": False}
     for line in text.splitlines():
         if not line.startswith("data:"):
             continue
@@ -157,7 +185,23 @@ def _usage_from_sse(text: str) -> dict:
             usage.update(event.get("usage", {}))
             if (event.get("delta") or {}).get("stop_reason"):
                 usage["_stop_reason"] = event["delta"]["stop_reason"]
+        elif event.get("type") == "message_stop":
+            usage["_complete"] = not usage.get("_error")
+        elif event.get("type") == "error":
+            usage["_error"] = True
+            usage["_complete"] = False
+    usage.pop("_error", None)
     return usage
+
+
+def upper_bound_usd(body: dict, raw: bytes, usage: dict | None = None) -> float:
+    """The most a request can cost: every request byte as an input token (a token is at least
+    one byte), or the reported input if larger, and the full max_tokens of output."""
+    usage = usage or {}
+    bound = {**usage,
+             "input_tokens": max(usage.get("input_tokens", 0), len(raw)),
+             "output_tokens": max(usage.get("output_tokens", 0), int(body.get("max_tokens") or 0))}
+    return cost_usd(body["model"], bound)
 
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -210,18 +254,36 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             headers = {h: self.headers[h] for h in _FORWARD_HEADERS if self.headers.get(h)}
             headers.update({"x-api-key": key, "accept-encoding": "identity",
                             "content-length": str(len(raw))})
+            free = urllib.parse.urlsplit(self.path).path in FREE_PATHS
+            base = {"tag": tag, "model": body.get("model"), "path": self.path,
+                    "stream": bool(body.get("stream")), "request": _asked(body)}
+            rid = None if free else ledger.reserve(base, upper_bound_usd(body, raw))
+
+            def close(row: dict, actual: float) -> None:
+                if rid is None:
+                    ledger.record({**base, **row, "cost_usd": 0.0})
+                else:
+                    ledger.settle(rid, {**base, **row}, actual)
+
             conn_cls = (http.client.HTTPSConnection if target.scheme == "https"
                         else http.client.HTTPConnection)
             conn = conn_cls(target.netloc, timeout=None)
             try:
                 conn.request("POST", self.path, body=raw, headers=headers)
-                resp = conn.getresponse()
-            except OSError as e:
-                ledger.record({"tag": tag, "model": body.get("model"), "status": "error",
-                               "error": f"{type(e).__name__}: {e}", "cost_usd": 0.0})
+            except OSError as e:          # never sent: nothing billed
+                conn.close()
+                close({"status": "error", "error": f"{type(e).__name__}: {e}"}, 0.0)
                 return self._reply(502, {"error": f"upstream unreachable: {type(e).__name__}"})
+            try:
+                resp = conn.getresponse()
+            except (http.client.HTTPException, OSError) as e:   # sent, no reply: maybe billed
+                conn.close()
+                close({"status": "error", "interrupted": True, "cost_upper_bound": True,
+                       "error": f"{type(e).__name__}: {e}"},
+                      0.0 if free else upper_bound_usd(body, raw))
+                return self._reply(502, {"error": f"upstream broke off: {type(e).__name__}"})
             # If the box hangs up, keep reading the reply to the end: it is billed either way.
-            # If the upstream breaks off, bill an upper bound: what was billed is then unknown.
+            # If the reply is incomplete in any way, bill the upper bound.
             box_listening = True
             interrupted = False
             seen = bytearray()
@@ -243,6 +305,8 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                             self.wfile.flush()
                         except OSError:
                             box_listening = False
+                if resp.length:           # a Content-Length reply that ended early
+                    interrupted = True
             except (http.client.HTTPException, OSError):
                 interrupted = True
             finally:
@@ -253,6 +317,8 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 usage = _usage_from_sse(text)
                 stop = usage.pop("_stop_reason", None)
                 reply_model = usage.pop("_model", None)
+                if not usage.pop("_complete") and resp.status == 200:
+                    interrupted = True    # no message_stop, or an error event mid-stream
             else:
                 try:
                     reply = json.loads(text)
@@ -260,28 +326,23 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                     reply_model = reply.get("model")
                 except (json.JSONDecodeError, AttributeError):
                     usage, stop = {}, None
-            # Bill the model that answered; count_tokens is free.
+                    if resp.status == 200:
+                        interrupted = True
             model = reply_model if reply_model in PRICES else body["model"]
-            if urllib.parse.urlsplit(self.path).path in FREE_PATHS:
-                usage = {}
-            billed = usage
-            if interrupted:
-                # Upper bound: every input token (a token is at least one byte of the request)
-                # and the full max_tokens of output.
-                billed = {**usage,
-                          "input_tokens": usage.get("input_tokens") or len(raw),
-                          "output_tokens": max(usage.get("output_tokens", 0),
-                                               int(body.get("max_tokens") or 0))}
-            row = {"tag": tag, "model": model, "status": resp.status,
-                   "stream": bool(body.get("stream")), "request": _asked(body),
-                   "stop_reason": stop, "usage": usage, "cost_usd": cost_usd(model, billed)}
+            row = {"model": model, "status": resp.status, "stop_reason": stop, "usage": usage}
             if interrupted:
                 row.update(interrupted=True, cost_upper_bound=True)
             if resp.status >= 400:
                 row["error"] = text[:1000]
             if not box_listening:
                 row["box_hung_up"] = True
-            ledger.record(row)
+            if free:
+                actual = 0.0
+            elif interrupted:
+                actual = upper_bound_usd(body, raw, usage)
+            else:
+                actual = cost_usd(model, usage)
+            close(row, actual)
 
     if os.path.exists(socket_path):
         os.unlink(socket_path)
@@ -300,6 +361,8 @@ def main(argv: list[str] | None = None) -> None:
     a = ap.parse_args(argv)
     key = a.key_file.read_text().strip()
     server = make_server(a.socket, key=key, ledger=Ledger(a.ledger, a.cap_usd), upstream=a.upstream)
+    # On SIGTERM stop taking requests; a reply still in flight keeps its reservation in the ledger.
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown).start())
     print(f"[proxy] listening on {a.socket}; cap {a.cap_usd} USD", flush=True)
     server.serve_forever()
 
