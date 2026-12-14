@@ -3,11 +3,24 @@ From: python:3.12-slim
 
 # The agent box image for AutoDiscovery (MEvolve #91). Python 3.12, pyarrow and AI2's
 # asta-autodiscovery, pinned; the full resolved set is written to /opt/requirements.lock.
+# The box has no network, so everything fetched at run time is fetched here instead:
+# tiktoken's encodings (token counting), and litellm uses its bundled model price map.
 
 %post
     export PIP_NO_CACHE_DIR=1
     pip install asta-autodiscovery==2.0.1 pyarrow
     pip freeze > /opt/requirements.lock
+    # Patch (MEvolve #91): asta-autodiscovery sends a temperature to every non-OpenAI model, and
+    # current Claude models reject sampling parameters. The build fails if the patch does not apply.
+    LLM=$(python -c "import autodiscovery.llm as m; print(m.__file__)")
+    sed -i 's/^    if provider_of(model) not in (OPENAI, AZURE):$/    if provider_of(model) == ANTHROPIC:\n        return False  # MEvolve #91: Claude rejects sampling parameters\n    if provider_of(model) not in (OPENAI, AZURE):/' "$LLM"
+    grep -q "MEvolve #91: Claude rejects sampling parameters" "$LLM"
+    python -c "from autodiscovery import llm; assert not llm.accepts_temperature('anthropic/claude-opus-5-5')"
+    export TIKTOKEN_CACHE_DIR=/opt/tiktoken
+    python -c "import tiktoken; [tiktoken.get_encoding(e) for e in ('cl100k_base', 'o200k_base')]"
+    chmod -R a+rX /opt/tiktoken
 
 %environment
     export PYTHONNOUSERSITE=1
+    export TIKTOKEN_CACHE_DIR=/opt/tiktoken
+    export LITELLM_LOCAL_MODEL_COST_MAP=True

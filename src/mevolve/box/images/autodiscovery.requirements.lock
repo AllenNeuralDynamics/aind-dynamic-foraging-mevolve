@@ -1,4 +1,4 @@
-# Resolved packages of autodiscovery-2.0.1-d8de9d33.sif (pip freeze at build, 2026-12-14).
+# Resolved packages of autodiscovery-2.0.1-7b946887.sif (pip freeze at build, 2026-12-14).
 ag2==0.10.0
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.5

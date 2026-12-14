@@ -1,6 +1,7 @@
 # AGENTS.md — aind-dynamic-foraging-mevolve
 
-MEvolve is the search tool for study 40 of `aind-dynamic-foraging-bfm-studies`. This file holds
+MEvolve is the search tool for study 40 of `aind-dynamic-foraging-bfm-studies`, and holds the agent
+box (`src/mevolve/box/`, ADR 0008) that the 40s studies share. This file holds
 the rules an agent must follow here. The vocabulary is in [`CONTEXT.md`](CONTEXT.md) and the
 decisions with their reasons are in [`docs/adr/`](docs/adr/); read both before changing the design.
 
