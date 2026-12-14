@@ -441,6 +441,12 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
 
         do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _refuse_method
 
+        def send_error(self, code, message=None, explain=None):
+            # the HTTP server's own refusals (an unknown method, a malformed request line or header)
+            ledger.record({"status": code, "refused": f"{getattr(self, 'command', None)} "
+                           f"{getattr(self, 'path', None)}: {message or ''}", "cost_usd": 0.0})
+            super().send_error(code, message, explain)
+
         def do_POST(self):
             tag = self.headers.get(TAG_HEADER)
             length = self.headers.get("Content-Length") or "0"

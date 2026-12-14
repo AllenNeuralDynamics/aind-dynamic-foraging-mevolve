@@ -841,3 +841,22 @@ def test_a_final_cap_refusal_leaves_a_stop_mark(tmp_path, box):
     with pytest.raises(proxy.CapRefused):
         ledger.reserve({}, 0.5)                            # could never fit: the run is over
     assert stop.exists()
+
+
+# -- Copilot round 23 (summary) -----------------------------------------------------------------
+
+@pytest.mark.parametrize("raw", [b"FOO /v1/messages HTTP/1.0\r\n\r\n", b"garbage\r\n\r\n"])
+def test_errors_from_the_http_server_itself_are_on_record(box, raw):
+    call, upstream, ledger = box()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(str(ledger.path.parent / "api.sock"))
+    s.settimeout(10)
+    s.sendall(raw)
+    assert s.recv(100)                                     # an answer (HTTP/0.9-style for garbage)
+    s.close()
+    for _ in range(50):
+        if ledger.path.exists():
+            break
+        threading.Event().wait(0.05)
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert row["status"] in (400, 501) and row["cost_usd"] == 0.0
