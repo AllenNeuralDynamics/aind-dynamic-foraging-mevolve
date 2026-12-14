@@ -415,11 +415,18 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                         else http.client.HTTPConnection)
             conn = conn_cls(target.netloc, timeout=None)
             try:
-                conn.request("POST", path, body=sent, headers=headers)
-            except OSError as e:          # never sent: nothing billed
+                conn.connect()
+            except OSError as e:          # never connected: nothing sent, nothing billed
                 conn.close()
                 close({"status": "error", "error": f"{type(e).__name__}: {e}"}, 0.0)
                 return self._reply(502, {"error": f"upstream unreachable: {type(e).__name__}"})
+            try:
+                conn.request("POST", path, body=sent, headers=headers)
+            except OSError as e:          # connected: a failed send may still have reached the API
+                conn.close()
+                close({"status": "error", "interrupted": True, "cost_upper_bound": True,
+                       "error": f"{type(e).__name__}: {e}"}, 0.0 if free else upper_bound_usd(body, sent))
+                return self._reply(502, {"error": f"upstream broke off while sending: {type(e).__name__}"})
             try:
                 resp = conn.getresponse()
             except (http.client.HTTPException, OSError) as e:   # sent, no reply: maybe billed

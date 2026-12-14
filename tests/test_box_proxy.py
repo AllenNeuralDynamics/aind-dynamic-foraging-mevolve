@@ -656,3 +656,22 @@ def test_only_image_blocks_raise_the_bound():
     res = {"type": "tool_result", "tool_use_id": "t1", "content": [img]}
     c = _message(messages=[{"role": "user", "content": [res]}])
     assert proxy.upper_bound_usd(c, proxy.wire(c)) > proxy.IMAGE_TOKEN_BOUND * 8 / 1e6   # counted
+
+
+# -- Copilot round 14 ---------------------------------------------------------------------------
+
+def test_a_send_that_fails_after_connecting_bills_the_bound(box, monkeypatch):
+    # sendall cannot say how much reached the API: once connected, a failed send may be billed
+    call, upstream, ledger = box()
+
+    real = http.client.HTTPConnection.request
+
+    def broken(self, *args, **kwargs):             # the proxy's upstream send only, not the test client
+        if isinstance(self, _UnixConnection):
+            return real(self, *args, **kwargs)
+        raise BrokenPipeError("reset while sending")
+    monkeypatch.setattr(http.client.HTTPConnection, "request", broken)
+    status, _ = call("POST", "/v1/messages", _message())
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert status == 502 and row["cost_upper_bound"] is True
+    assert row["actual_usd"] == pytest.approx(proxy.upper_bound_usd(_message(), proxy.wire(_message())))
