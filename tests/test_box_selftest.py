@@ -66,9 +66,11 @@ def test_unknown_file_kind_fails(tmp_path):
 
 
 def test_real_looking_key_in_env_fails(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-abc")
+    monkeypatch.setattr(selftest.os, "environ", {"ANTHROPIC_API_KEY": "sk-ant-api03-abc"})
     assert selftest.check_env()
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "box-no-key")
+    # the box's own dummy key and a commit SHA are fine
+    monkeypatch.setattr(selftest.os, "environ", {"ANTHROPIC_API_KEY": "box-no-key",
+                                                 "GIT_SHA": "0123456789abcdef0123456789abcdef01234567"})
     assert selftest.check_env() == []
 
 
@@ -105,10 +107,20 @@ def test_code_files_are_scanned(tmp_path):
     assert selftest.check_payload(tmp_path / "ok", ALLOWED, FORBIDDEN) == []
 
 
-def test_any_key_like_value_in_env_fails(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "box-no-key")
-    monkeypatch.setenv("SOME_TOKEN", "x-sk-ant-oat01-abc")
+@pytest.mark.parametrize("name,value", [("SOME_VAR", "x-sk-ant-oat01-abc"),
+                                        ("WANDB_API_KEY", "0123456789abcdef0123456789abcdef01234567"),
+                                        ("GITHUB_TOKEN", "ghp_abc"), ("DB_PASSWORD", "x")])
+def test_any_secret_in_env_fails(monkeypatch, name, value):
+    monkeypatch.setattr(selftest.os, "environ", {"ANTHROPIC_API_KEY": "box-no-key", name: value})
     assert selftest.check_env()
-    monkeypatch.delenv("SOME_TOKEN")
-    monkeypatch.setenv("WANDB_API_KEY", "0123456789abcdef0123456789abcdef01234567")
-    assert selftest.check_env()
+
+
+def test_nested_control_files_are_scanned(tmp_path):
+    (tmp_path / "notes").mkdir()
+    d = _payload(tmp_path, {"notes/manifest.json": '{"mice": ["999"]}'})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)
+
+
+def test_id_column_without_an_allowed_list_fails(tmp_path):
+    d = _payload(tmp_path, {"s.csv": pd.DataFrame({"subject_id": ["111"], "session_id": ["999_x"]})})
+    assert selftest.check_payload(d, {"subject_id": ["111", "112"]}, FORBIDDEN)

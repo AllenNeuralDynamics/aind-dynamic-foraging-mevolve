@@ -21,6 +21,9 @@ From: python:3.12-slim
     chmod -R a+rX /opt/tiktoken
 
 %environment
+    # The base image's GPG_KEY (a public release-signing fingerprint, used only at build time)
+    # would trip the self-test's secret scan.
+    unset GPG_KEY
     export PYTHONNOUSERSITE=1
     export TIKTOKEN_CACHE_DIR=/opt/tiktoken
     export LITELLM_LOCAL_MODEL_COST_MAP=True

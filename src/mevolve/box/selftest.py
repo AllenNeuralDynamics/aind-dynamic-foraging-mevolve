@@ -62,15 +62,17 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
     problems = []
     for path in sorted(p for p in Path(root).rglob("*") if p.is_file()):
         rel = path.relative_to(root)
-        if path.name in ("box_lists.json", "manifest.json"):
-            continue                    # the lists name the forbidden mice; the manifest holds hex digests
+        if str(rel) in ("box_lists.json", "manifest.json"):
+            continue                    # root control files only: the lists name the forbidden mice
         if path.suffix in TABLES:
             table = _read_table(path)
             if not any(c in table.columns for c in ID_COLUMNS) and str(rel) not in id_free:
                 problems.append(f"{rel}: table has no subject_id or session_id column and is not "
                                 "declared id-free")
             for col in ID_COLUMNS:
-                if col in table.columns and col in allowed:
+                if col in table.columns and col not in allowed:
+                    problems.append(f"{rel}: has a {col} column but the payload lists no allowed {col}")
+                elif col in table.columns:
                     extra = sorted({str(v) for v in table[col].dropna()} - allowed[col])
                     if extra:
                         problems.append(f"{rel}: {col} not allowed: {extra[:5]}"
@@ -94,19 +96,18 @@ def check_absent(paths) -> list[str]:
     return [f"{p} is visible in the box" for p in paths if os.path.exists(p)]
 
 
-_WANDB_KEY = re.compile(r"^[0-9a-f]{40}$")
+_SECRET_PARTS = {"KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIALS"}
+_DUMMY = {"", "box-no-key"}
 
 
 def check_env() -> list[str]:
-    """No API key of any kind in the box's environment."""
+    """No key, token or password in the box's environment, except the box's own dummy key."""
     problems = []
     for name, value in os.environ.items():
         if "sk-ant-" in value:
             problems.append(f"an Anthropic key is in the environment ({name})")
-        elif "WANDB" in name.upper() and "KEY" in name.upper() and value:
-            problems.append(f"a W&B key is in the environment ({name})")
-        elif _WANDB_KEY.match(value):
-            problems.append(f"a key-like value is in the environment ({name})")
+        elif _SECRET_PARTS & set(name.upper().split("_")) and value not in _DUMMY:
+            problems.append(f"a secret-like variable is in the environment ({name})")
     return problems
 
 

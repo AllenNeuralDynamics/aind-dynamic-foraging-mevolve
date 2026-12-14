@@ -220,18 +220,29 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 ledger.record({"tag": tag, "model": body.get("model"), "status": "error",
                                "error": f"{type(e).__name__}: {e}", "cost_usd": 0.0})
                 return self._reply(502, {"error": f"upstream unreachable: {type(e).__name__}"})
-            self.send_response(resp.status)
-            for name, value in resp.getheaders():
-                if name.lower() not in ("connection", "transfer-encoding", "content-length",
-                                        "keep-alive"):
-                    self.send_header(name, value)
-            self.end_headers()
+            # If the box hangs up, keep reading the reply to the end: it is billed either way.
+            box_listening = True
             seen = bytearray()
-            while chunk := resp.read1(65536):
-                self.wfile.write(chunk)
-                self.wfile.flush()
-                seen += chunk
-            conn.close()
+            try:
+                try:
+                    self.send_response(resp.status)
+                    for name, value in resp.getheaders():
+                        if name.lower() not in ("connection", "transfer-encoding", "content-length",
+                                                "keep-alive"):
+                            self.send_header(name, value)
+                    self.end_headers()
+                except OSError:
+                    box_listening = False
+                while chunk := resp.read1(65536):
+                    seen += chunk
+                    if box_listening:
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except OSError:
+                            box_listening = False
+            finally:
+                conn.close()
             text = seen.decode("utf-8", "replace")
             reply_model = None
             if "text/event-stream" in (resp.getheader("content-type") or ""):
@@ -254,6 +265,8 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                    "stop_reason": stop, "usage": usage, "cost_usd": cost_usd(model, usage)}
             if resp.status >= 400:
                 row["error"] = text[:1000]
+            if not box_listening:
+                row["box_hung_up"] = True
             ledger.record(row)
 
     if os.path.exists(socket_path):

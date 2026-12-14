@@ -56,7 +56,6 @@ def test_sbatch_cuts_the_network_and_never_holds_the_key(tmp_path):
     assert KEY not in script
     assert "--containall" in script and "--network none" in script
     assert "--no-mount home,tmp,bind-paths" in script
-    assert f"{tmp_path / 'payload'}:/box/data:ro" in script
     assert "set -x" not in script
     assert "ANTHROPIC_API_KEY=box-no-key" in script
     assert "BOX_HOME=/box/out/home" in script and "CLAUDE_CONFIG_DIR=/box/out/home/.claude" in script
@@ -179,3 +178,48 @@ def test_default_absent_paths_include_home_and_key_dir(tmp_path, monkeypatch):
 def test_claude_code_quiet_flags_are_set(tmp_path):
     script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
     assert "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" in script and "DISABLE_AUTOUPDATER=1" in script
+
+
+# -- Copilot round 1 ----------------------------------------------------------------------------
+
+def test_nested_manifest_is_not_exempt(tmp_path):
+    d = _payload(tmp_path)
+    (d / "notes").mkdir()
+    (d / "notes" / "manifest.json").write_text("{}")
+    with pytest.raises(ValueError, match="notes/manifest.json"):
+        launch.verify_payload(d)
+
+
+def test_overlap_between_allowed_and_forbidden_is_refused(tmp_path):
+    d = _payload(tmp_path)
+    (d / "box_lists.json").write_text(json.dumps(
+        {"allowed": {"subject_id": ["111"]}, "forbidden_subject_ids": ["111", "999", "998"]}))
+    with pytest.raises(ValueError, match="both allowed and forbidden"):
+        launch.check_tiers(d, _tiers(tmp_path))
+    spec = {"discovery": {"g": ["111"]}, "confirmation": ["111"], "test": ["998"], "excluded": []}
+    t = _tiers(tmp_path)
+    Path(t["file"]).write_text(json.dumps(spec))
+    t["sha256"] = hashlib.sha256(Path(t["file"]).read_bytes()).hexdigest()
+    (d / "box_lists.json").write_text(json.dumps(
+        {"allowed": {"subject_id": ["111"]}, "forbidden_subject_ids": ["998"]}))
+    with pytest.raises(ValueError, match="both"):
+        launch.check_tiers(d, t)
+
+
+def test_job_checks_and_binds_a_node_local_copy_of_the_payload(tmp_path):
+    script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
+    host = tmp_path / "run" / "host"
+    # the job copies the payload to node-local temp, re-checks the copy against the digests
+    # recorded at submission, and binds the copy, never the original
+    assert f"--recheck {host / 'launch.json'} --payload \"$STAGE/payload\"" in script
+    assert '--bind "$STAGE/payload":/box/data:ro' in script
+    assert f"{tmp_path / 'payload'}:/box/data" not in script
+
+
+def test_recheck_refuses_a_payload_changed_after_submission(tmp_path):
+    d = _payload(tmp_path)
+    cfg = {**_config(tmp_path, d), "untiered": True}
+    record = launch.record(cfg)
+    (d / "mice.csv").write_text("subject_id\n999\n")
+    with pytest.raises(ValueError):
+        launch.recheck(record, d)

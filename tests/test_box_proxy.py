@@ -279,3 +279,26 @@ def test_reply_model_sets_the_price(box):
     # the fake upstream answers as claude-opus-5-5: the reply's model is what is billed
     assert row["model"] == "claude-opus-5-5"
     assert row["cost_usd"] == pytest.approx(proxy.cost_usd("claude-opus-5-5", row["usage"]))
+
+
+def test_reply_is_priced_even_if_the_box_hangs_up(tmp_path):
+    upstream = _Upstream(stream=True)
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10)
+    sock = str(tmp_path / "api.sock")
+    server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream=upstream.url)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    raw = json.dumps(_message(stream=True)).encode()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock)
+    s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: box\r\nContent-Type: application/json\r\n"
+              + f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
+    s.recv(10)          # read a little, then hang up mid-stream
+    s.close()
+    for _ in range(100):
+        if ledger.path.exists() and ledger.path.read_text().strip():
+            break
+        threading.Event().wait(0.05)
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert row["usage"]["output_tokens"] == 500
+    server.shutdown()
+    upstream.close()
