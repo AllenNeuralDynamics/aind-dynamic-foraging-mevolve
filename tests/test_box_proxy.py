@@ -441,7 +441,8 @@ def test_images_raise_the_bound_and_documents_are_refused():
 def test_the_upper_bound_uses_the_answering_model():
     body = {**_message(), "model": "claude-sonnet-5-5"}
     raw = json.dumps(body).encode()
-    assert proxy.upper_bound_usd(body, raw, {}, "claude-opus-5-5") > proxy.upper_bound_usd(body, raw)
+    # a known answering model sets the rates; an unknown one gets the dearest priced model's
+    assert proxy.upper_bound_usd(body, raw, {}, "claude-sonnet-5-5") < proxy.upper_bound_usd(body, raw)
 
 
 # -- independent review (2026-12-14) ------------------------------------------------------------
@@ -608,3 +609,35 @@ def test_a_cache_split_that_adds_up_is_priceable():
 def test_the_cap_must_be_a_finite_amount(tmp_path, cap):
     with pytest.raises(ValueError, match="cap"):
         proxy.Ledger(tmp_path / "l.jsonl", cap_usd=cap)
+
+
+
+# -- Copilot round 12 ---------------------------------------------------------------------------
+
+def test_a_reservation_covers_the_dearest_reply_model():
+    body = {**_message(max_tokens=128000), "model": "claude-sonnet-5-5"}
+    sent = proxy.wire(body)
+    assert proxy.upper_bound_usd(body, sent) == pytest.approx(
+        proxy.upper_bound_usd(body, sent, None, "claude-opus-5-5"))
+
+
+def test_a_stream_without_a_final_output_count_bills_the_bound(tmp_path):
+    # message_start's output count is provisional; the final one comes in message_delta
+    text = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "x" * 50}}
+    up = _upstream_sending(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                           + _sse(_START, text, {"type": "message_stop"}))
+    ledger, row = _call_through(tmp_path, up, body=_message(stream=True))
+    assert row["cost_upper_bound"] is True
+
+
+@pytest.mark.parametrize("length,status", [("1000000000000", 413), ("-5", 400), ("abc", 400)])
+def test_the_request_size_is_bounded_before_reading(box, length, status):
+    call, upstream, ledger = box()
+    conn = _UnixConnection(str(ledger.path.parent / "api.sock"))
+    conn.connect()
+    conn.sock.settimeout(10)
+    conn.putrequest("POST", "/v1/messages")
+    conn.putheader("Content-Length", length)
+    conn.endheaders()
+    assert conn.getresponse().status == status
+    assert upstream.requests == []

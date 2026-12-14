@@ -56,6 +56,7 @@ GEO_FACTOR = {"global": 1.0, "us": 1.1}        # US-only inference costs 1.1x
 PATH = "/v1/messages"
 FREE_PATHS = ("/v1/messages/count_tokens",)   # allowed and never billed
 IMAGE_TOKEN_BOUND = 10_000                    # an image costs tokens by its size, not its bytes
+MAX_REQUEST_BYTES = 32 * 1024 * 1024         # the Messages API's own request size limit
 
 # What may pass, rather than what may not: anything new to the API is refused until priced here.
 _FORWARD_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept")
@@ -210,9 +211,10 @@ def _blocks(obj, kind: str) -> int:
 def upper_bound_usd(body: dict, sent: bytes, usage=None, model: str | None = None) -> float:
     """The most a request can cost: every byte sent as an input token at the dearest input rate (a
     1-hour cache write; a token is at least one byte) plus IMAGE_TOKEN_BOUND per image, or the
-    reported prompt if larger; the full max_tokens of output, or the reported output if larger; at
-    the price of ``model`` (default: the requested one), with US-only inference."""
-    p = PRICES[model or body["model"]]
+    reported prompt if larger; the full max_tokens of output, or the reported output if larger;
+    with US-only inference. Priced as ``model`` when the answering model is known, else at the
+    dearest priced model's rates, since the reply's model is known only once it arrives."""
+    p = PRICES[model] if model else {k: max(r[k] for r in PRICES.values()) for k in PRICES[body["model"]]}
     prompt = max(len(sent) + IMAGE_TOKEN_BOUND * _blocks(body.get("messages"), "image"),
                  sum(_count(usage, k) for k in _COUNTS if k != "output_tokens"))
     output = max(int(body.get("max_tokens") or 0), _count(usage, "output_tokens"))
@@ -299,7 +301,8 @@ def _usage_from_sse(text: str) -> dict:
             kind = event["type"]
             if kind == "message_start":
                 msg = event["message"]
-                usage.update(msg.get("usage", {}))
+                # its output count is provisional: only message_delta's is final
+                usage.update({k: v for k, v in msg.get("usage", {}).items() if k != "output_tokens"})
                 if msg.get("model"):
                     usage["_model"] = msg["model"]
             elif kind == "message_delta":
@@ -350,8 +353,15 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 self._reply(403, {"error": f"only POST {PATH} is allowed, not GET {self.path}"})
 
         def do_POST(self):
-            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             tag = self.headers.get(TAG_HEADER)
+            length = self.headers.get("Content-Length") or "0"
+            if not length.isdigit():
+                ledger.record({"tag": tag, "status": 400, "refused": "bad Content-Length", "cost_usd": 0.0})
+                return self._reply(400, {"error": "Content-Length must be a whole number of bytes"})
+            if int(length) > MAX_REQUEST_BYTES:
+                ledger.record({"tag": tag, "status": 413, "refused": f"{length} bytes", "cost_usd": 0.0})
+                return self._reply(413, {"error": f"requests are limited to {MAX_REQUEST_BYTES} bytes"})
+            raw = self.rfile.read(int(length))
             try:
                 body = parse(raw or b"{}")
             except ValueError as e:
@@ -414,7 +424,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 conn.close()
                 close({"status": "error", "interrupted": True, "cost_upper_bound": True,
                        "error": f"{type(e).__name__}: {e}"},
-                      0.0 if free else upper_bound_usd(body, sent))
+                      0.0 if free else upper_bound_usd(body, sent))       # no reply: dearest rates
                 return self._reply(502, {"error": f"upstream broke off: {type(e).__name__}"})
             # If the box hangs up, keep reading the reply to the end: it is billed either way.
             # If the reply is incomplete in any way, bill the upper bound.
@@ -463,8 +473,10 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                     if resp.status == 200:
                         interrupted = True
             model = reply_model if reply_model in PRICES else body["model"]
-            row = {"model": model, "status": resp.status, "stop_reason": stop, "usage": usage}
-            unpriced = resp.status == 200 and not priceable(usage)
+            row = {"model": reply_model or body["model"], "status": resp.status, "stop_reason": stop,
+                   "usage": usage}
+            # a reply must name a priced model: otherwise the proxy cannot know its rates
+            unpriced = resp.status == 200 and (not priceable(usage) or reply_model not in PRICES)
             if interrupted:
                 row.update(interrupted=True)
             if interrupted or unpriced:
@@ -478,7 +490,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             if free:
                 actual = 0.0
             elif interrupted or unpriced:
-                actual = upper_bound_usd(body, sent, usage, model)
+                actual = upper_bound_usd(body, sent, usage, reply_model if reply_model in PRICES else None)
             else:
                 actual = cost_usd(model, usage)
             close(row, actual)
