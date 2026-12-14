@@ -600,3 +600,11 @@ def test_a_cache_split_that_adds_up_is_priceable():
     usage = {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 3,
              "cache_creation": {"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 2}}
     assert proxy.priceable(usage)
+
+
+# -- Copilot round 10 ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("cap", [float("nan"), float("inf"), -1.0])
+def test_the_cap_must_be_a_finite_amount(tmp_path, cap):
+    with pytest.raises(ValueError, match="cap"):
+        proxy.Ledger(tmp_path / "l.jsonl", cap_usd=cap)

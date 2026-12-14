@@ -29,6 +29,7 @@ import argparse
 import http.client
 import http.server
 import json
+import math
 import os
 import signal
 import socketserver
@@ -234,6 +235,8 @@ class Ledger:
     def __init__(self, path: Path, cap_usd: float):
         self.path = Path(path)
         self.cap_usd = float(cap_usd)
+        if not math.isfinite(self.cap_usd) or self.cap_usd < 0:   # NaN would compare False: no cap
+            raise ValueError(f"the dollar cap must be a finite amount of 0 or more, not {cap_usd!r}")
         self._lock = threading.Condition()
         self._open: dict[str, float] = {}
         self.total = 0.0

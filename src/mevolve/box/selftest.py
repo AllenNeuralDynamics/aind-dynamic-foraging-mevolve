@@ -63,10 +63,16 @@ def _read_table(path: Path):
 
 
 def _parquet_metadata(path: Path) -> str:
-    """The key-value metadata of a Parquet file and of its fields, as text. The serialised Arrow
+    """The key-value metadata of a Parquet file and of its fields, nested ones included, as text. The serialised Arrow
     schema is left out: its field names and metadata are read from the schema itself."""
     import pyarrow.parquet as pq
-    stores = [pq.read_metadata(path).metadata] + [f.metadata for f in pq.read_schema(path)]
+
+    def fields(field):                  # a field and every field nested in it (struct, list, map)
+        yield field
+        for i in range(field.type.num_fields):
+            yield from fields(field.type.field(i))
+    stores = [pq.read_metadata(path).metadata] + [f.metadata for top in pq.read_schema(path)
+                                                  for f in fields(top)]
     return _norm("\n".join(x.decode("utf-8", "replace") for md in stores for k, v in (md or {}).items()
                            if k != b"ARROW:schema" for x in (k, v)))
 

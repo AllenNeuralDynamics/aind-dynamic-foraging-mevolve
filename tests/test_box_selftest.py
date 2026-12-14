@@ -245,3 +245,17 @@ def test_csv_measurements_stay_numbers(tmp_path):
     assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []
     (tmp_path / "s.csv").write_text("subject_id,nearest\n111,999\n")
     assert selftest.check_payload(d, ALLOWED, FORBIDDEN)       # a whole number is still caught
+
+
+# -- Copilot round 10 ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("kind", ["struct", "list"])
+def test_nested_field_metadata_is_scanned(tmp_path, kind):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    child = pa.field("a" if kind == "struct" else "item", pa.float64(), metadata={b"note": b"999: 0.91"})
+    t = pa.struct([child]) if kind == "struct" else pa.list_(child)
+    value = [{"a": 1.0}] if kind == "struct" else [[1.0]]
+    table = pa.table({"subject_id": pa.array(["111"]), "x": pa.array(value, type=t)})
+    pq.write_table(table, tmp_path / "t.parquet")
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)

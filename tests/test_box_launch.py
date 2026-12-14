@@ -449,3 +449,13 @@ def test_a_dry_run_leaves_a_claimed_run_alone(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="already"):
         launch.main([str(tmp_path / "run.json"), "--dry-run"])
     assert (tmp_path / "run" / "host" / "launch.json").read_text() == record
+
+
+# -- Copilot round 10 ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("cap", ["nan", "inf", -1, 0, "10"])
+def test_the_run_cap_must_be_a_positive_finite_number(tmp_path, cap):
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True,
+           "cap_usd": float(cap) if cap in ("nan", "inf") else cap}
+    with pytest.raises(ValueError, match="cap_usd"):
+        launch.check_config(cfg)

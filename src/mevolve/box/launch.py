@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -97,9 +98,12 @@ def _ids(tier) -> set[str]:
 
 
 def check_config(cfg: dict) -> None:
-    """A run must name its tier file, or say explicitly that its data have no tiers."""
+    """A run must name its tier file (or say its data have no tiers), and a positive, finite cap."""
     if "tiers" not in cfg and not cfg.get("untiered"):
         raise ValueError("the run config names no tiers; add 'tiers', or 'untiered': true")
+    cap = cfg.get("cap_usd")
+    if isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap <= 0:
+        raise ValueError(f"cap_usd must be a positive, finite number of dollars, not {cap!r}")
 
 
 def check_partition(spec: dict, freeze: dict) -> dict[str, str]:
