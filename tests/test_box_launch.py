@@ -25,6 +25,7 @@ def _payload(tmp_path):
 def _config(tmp_path, payload):
     key_file = tmp_path / "key"
     key_file.write_text(KEY)
+    (tmp_path / "img.sif").write_bytes(b"not a real image")
     return {"name": "toy", "image": str(tmp_path / "img.sif"), "payload": str(payload),
             "run_dir": str(tmp_path / "run"), "cap_usd": 5, "key_file": str(key_file),
             "program": ["auto-discovery", "--n_experiments", "2", "/box/data/mice.csv"],
@@ -486,3 +487,43 @@ def test_the_log_folder_is_created_before_submitting(tmp_path, monkeypatch):
     (tmp_path / "run.json").write_text(json.dumps(cfg))
     assert launch.main([str(tmp_path / "run.json")]) == 0
     assert (tmp_path / "logs" / "box").is_dir()
+
+
+
+# -- Copilot round 18 (summary) -----------------------------------------------------------------
+
+def test_the_key_path_is_expanded_and_must_exist(tmp_path, monkeypatch, capsys):
+    # a quoted "~" is never expanded by the job's shell: the proxy could not open the key
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True, "key_file": "~/key"}
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert f"--key-file {tmp_path / 'key'}" in out and "~/key" not in out
+    (tmp_path / "run.json").write_text(json.dumps({**cfg, "key_file": "~/missing"}))
+    with pytest.raises(ValueError, match="key"):
+        launch.main([str(tmp_path / "run.json"), "--dry-run"])
+
+
+def test_the_job_runs_a_checked_copy_of_the_image(tmp_path):
+    d = _payload(tmp_path)
+    cfg = {**_config(tmp_path, d), "untiered": True}
+    script = launch.sbatch_script(cfg)
+    assert 'cp --no-preserve=mode,ownership ' + str(tmp_path / "img.sif") + ' "$STAGE/image.sif"' in script
+    assert '--image "$STAGE/image.sif"' in script
+    run = script[script.index("apptainer exec"):]
+    assert '"$STAGE/image.sif"' in run and str(tmp_path / "img.sif") not in run
+    rec = launch.record(cfg)
+    staged = tmp_path / "staged.sif"
+    staged.write_bytes((tmp_path / "img.sif").read_bytes())
+    launch.recheck(rec, d, image=staged)
+    staged.write_bytes(b"another image")
+    with pytest.raises(ValueError, match="image"):
+        launch.recheck(rec, d, image=staged)
+
+
+def test_a_missing_image_is_refused(tmp_path):
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True}
+    (tmp_path / "img.sif").unlink()
+    with pytest.raises(ValueError, match="image"):
+        launch.record(cfg)

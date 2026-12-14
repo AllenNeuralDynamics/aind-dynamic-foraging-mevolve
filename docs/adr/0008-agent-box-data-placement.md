@@ -23,7 +23,7 @@ file crafted to evade the scan is out of scope: producers are this project's own
 | Relay (box) | `127.0.0.1:8765` → the socket. Programs use `ANTHROPIC_BASE_URL`. |
 | Payload scan (host, in the job) | On the node-local copy, before the box starts: every table row carries an allowed ID; no file name, column name, index, value or text names a held-out mouse; the control files hold only IDs, file names and digests. Then the list of held-out mice is removed from the copy. |
 | Self-test (box) | Before the program starts: outside paths are absent; the network fails; the relay answers; no real key is present. |
-| Launcher (host) | Checks the payload against its manifest. Checks the allowed and forbidden lists against the tier file itself (sha256-pinned) and the data freeze, independent of the producer and of the run config's own tier names. Refuses a payload with symlinks and a run whose `out/` is not empty. Keeps the ledger and logs in `host/`, which is not bound, so the box cannot reset its own cap. |
+| Launcher (host) | Checks the payload against its manifest. Checks the allowed and forbidden lists against the tier file itself (sha256-pinned) and the data freeze, independent of the producer and of the run config's own tier names. Refuses a payload with symlinks, a missing image or key file, and a run whose `out/` is not empty. The job runs node-local copies of the payload and the image, each re-checked against the digests recorded at submission. Keeps the ledger and logs in `host/`, which is not bound, so the box cannot reset its own cap. |
 
 Each study owns its payload and its program (MEvolve ADR 0002). The box is the same for all.
 

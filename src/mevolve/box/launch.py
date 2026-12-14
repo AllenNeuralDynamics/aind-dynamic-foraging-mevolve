@@ -204,20 +204,24 @@ def check_fresh_out(run_dir) -> None:
 
 def record(cfg: dict) -> dict:
     """What the launcher checked at submission, written to ``host/launch.json``. The job re-checks
-    its copy of the payload against it (``recheck``) before the box starts."""
+    its copies of the payload and the image against it (``recheck``) before the box starts."""
     payload = Path(cfg["payload"])
     git = subprocess.run(["git", "-C", str(CODE), "rev-parse", "HEAD"], capture_output=True,
                          text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "-C", str(CODE), "status", "--porcelain", "--", "."],
                                 capture_output=True, text=True).stdout.strip())
+    if not Path(cfg["image"]).is_file():
+        raise ValueError(f"image not found: {cfg['image']}")
     return {"config": cfg, "mevolve_git_sha": git, "box_code_dirty": dirty,
-            "image_sha256": _sha256(Path(cfg["image"])) if Path(cfg["image"]).exists() else None,
+            "image_sha256": _sha256(Path(cfg["image"])),
             "payload_manifest_sha256": _sha256(payload / "manifest.json")}
 
 
-def recheck(rec: dict, payload: Path) -> None:
-    """Refuse a payload copy that differs from what was checked at submission."""
+def recheck(rec: dict, payload: Path, image: Path | None = None) -> None:
+    """Refuse a payload copy, or an image copy, that differs from what was checked at submission."""
     check_fresh_out(rec["config"]["run_dir"])
+    if image is not None and _sha256(Path(image)) != rec["image_sha256"]:
+        raise ValueError("the image changed after submission")
     if _sha256(Path(payload) / "manifest.json") != rec["payload_manifest_sha256"]:
         raise ValueError("payload manifest changed after submission")
     verify_payload(payload)
@@ -262,7 +266,10 @@ trap 'rm -rf "$SOCK" "$STAGE"' EXIT
 # /allen grants access by ACL with mode 000; a copy keeps the mode, not the ACL, so reset it.
 cp -rL --no-preserve=mode,ownership {q(str(cfg['payload']))} "$STAGE/payload"
 chmod -R u+rwX,go-rwx "$STAGE/payload"
-{q(py)} {q(str(CODE / 'launch.py'))} --recheck {q(str(host / 'launch.json'))} --payload "$STAGE/payload"
+# The image too: the box runs a node-local copy whose digest is the one recorded at submission.
+cp --no-preserve=mode,ownership {q(str(cfg['image']))} "$STAGE/image.sif"
+{q(py)} {q(str(CODE / 'launch.py'))} --recheck {q(str(host / 'launch.json'))} --payload "$STAGE/payload" \\
+  --image "$STAGE/image.sif"
 {q(py)} {q(str(CODE / 'proxy.py'))} --socket "$SOCK/api.sock" --key-file {q(str(cfg['key_file']))} \\
   --ledger {q(str(host / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} > {q(str(host / 'proxy.log'))} 2>&1 &
 PROXY=$!
@@ -276,7 +283,7 @@ apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none 
   --bind {q(str(out))}:/box/out \\
   --bind "$STAGE/tmp":/tmp \\
   --env {q(env_flag)} \\
-  {q(str(cfg['image']))} \\
+  "$STAGE/image.sif" \\
   /bin/bash /box/code/inbox.sh {program}
 """
 
@@ -287,15 +294,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--recheck", type=Path, help="inside the job: a launch.json to re-check against")
     ap.add_argument("--payload", type=Path, help="with --recheck: the payload copy to check")
+    ap.add_argument("--image", type=Path, help="with --recheck: the image copy to check")
     a = ap.parse_args(argv)
     if a.recheck:
-        recheck(json.loads(a.recheck.read_text()), a.payload)
+        recheck(json.loads(a.recheck.read_text()), a.payload, a.image)
         seal(a.payload)
         print(f"[launch] payload copy re-checked and scanned: {a.payload}", flush=True)
         return 0
     cfg = json.loads(a.config.read_text())
     check_config(cfg)
     cfg["payload"] = str(Path(cfg["payload"]).resolve())   # a symlinked root names its target once
+    # the job's shell never expands a quoted "~": name the key file and the image by full path
+    for k in ("key_file", "image"):
+        cfg[k] = str(Path(cfg[k]).expanduser().resolve())
+    if not Path(cfg["key_file"]).is_file():
+        raise ValueError(f"key file not found: {cfg['key_file']}")
     if (Path(cfg["run_dir"]) / "host" / "claim.json").exists():
         raise ValueError(f"{cfg['run_dir']} was already claimed by a launch: use a new run_dir")
     check_fresh_out(cfg["run_dir"])
