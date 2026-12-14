@@ -474,3 +474,15 @@ def test_a_dry_run_writes_nothing(tmp_path, capsys):
     assert not (tmp_path / "run").exists()                # no record a queued job could read
     out = capsys.readouterr().out
     assert "apptainer exec" in out and "payload_manifest_sha256" in out
+
+
+# -- Copilot round 13 ---------------------------------------------------------------------------
+
+def test_the_log_folder_is_created_before_submitting(tmp_path, monkeypatch):
+    real = launch.subprocess.run
+    monkeypatch.setattr(launch.subprocess, "run",
+                        lambda args, **kw: real(["echo", "123"] if args[0] == "sbatch" else args, **kw))
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True, "log_dir": str(tmp_path / "logs" / "box")}
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    assert launch.main([str(tmp_path / "run.json")]) == 0
+    assert (tmp_path / "logs" / "box").is_dir()

@@ -641,3 +641,18 @@ def test_the_request_size_is_bounded_before_reading(box, length, status):
     conn.endheaders()
     assert conn.getresponse().status == status
     assert upstream.requests == []
+
+
+# -- Copilot round 13 ---------------------------------------------------------------------------
+
+def test_only_image_blocks_raise_the_bound():
+    # a tool input is the model's own JSON: an "image" record there is bytes, not an image
+    def body(kind):
+        use = {"type": "tool_use", "id": "t1", "name": "run", "input": {"rows": [{"type": kind}] * 50}}
+        return _message(messages=[{"role": "user", "content": "go"}, {"role": "assistant", "content": [use]}])
+    a, b = body("image"), body("imagX")
+    assert proxy.upper_bound_usd(a, proxy.wire(a)) == pytest.approx(proxy.upper_bound_usd(b, proxy.wire(b)))
+    img = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA"}}
+    res = {"type": "tool_result", "tool_use_id": "t1", "content": [img]}
+    c = _message(messages=[{"role": "user", "content": [res]}])
+    assert proxy.upper_bound_usd(c, proxy.wire(c)) > proxy.IMAGE_TOKEN_BOUND * 8 / 1e6   # counted

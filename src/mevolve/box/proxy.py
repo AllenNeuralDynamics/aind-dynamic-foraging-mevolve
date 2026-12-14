@@ -199,13 +199,15 @@ def cost_usd(model: str, usage: dict) -> float:
             + writes) / 1e6 * GEO_FACTOR[usage.get("inference_geo", "global")]
 
 
-def _blocks(obj, kind: str) -> int:
-    """How many content blocks of type ``kind`` the body holds, at any depth."""
-    if isinstance(obj, dict):
-        return (obj.get("type") == kind) + sum(_blocks(v, kind) for v in obj.values())
-    if isinstance(obj, list):
-        return sum(_blocks(v, kind) for v in obj)
-    return 0
+def _images(body: dict) -> int:
+    """How many image blocks the messages hold, in their content and in tool results' content.
+    Tool inputs are the model's own JSON, already counted as bytes."""
+    def count(content) -> int:
+        if not isinstance(content, list):
+            return 0
+        return sum((b.get("type") == "image") + (count(b.get("content")) if b.get("type") == "tool_result" else 0)
+                   for b in content if isinstance(b, dict))
+    return sum(count(m.get("content")) for m in body.get("messages") or [] if isinstance(m, dict))
 
 
 def upper_bound_usd(body: dict, sent: bytes, usage=None, model: str | None = None) -> float:
@@ -215,7 +217,7 @@ def upper_bound_usd(body: dict, sent: bytes, usage=None, model: str | None = Non
     with US-only inference. Priced as ``model`` when the answering model is known, else at the
     dearest priced model's rates, since the reply's model is known only once it arrives."""
     p = PRICES[model] if model else {k: max(r[k] for r in PRICES.values()) for k in PRICES[body["model"]]}
-    prompt = max(len(sent) + IMAGE_TOKEN_BOUND * _blocks(body.get("messages"), "image"),
+    prompt = max(len(sent) + IMAGE_TOKEN_BOUND * _images(body),
                  sum(_count(usage, k) for k in _COUNTS if k != "output_tokens"))
     output = max(int(body.get("max_tokens") or 0), _count(usage, "output_tokens"))
     rate_in = max(p["input"], p["cache_write"], p["cache_write_1h"])

@@ -315,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     script = host / "box.sbatch"
     script.write_text(sbatch_script(cfg))
     log = Path(cfg.get("log_dir", "~/logfile")).expanduser() / f"box-{cfg['name']}-%j.log"
+    log.parent.mkdir(parents=True, exist_ok=True)      # Slurm cannot open a log in a missing folder
     res = subprocess.run(["sbatch", "--parsable", f"--output={log}", f"--error={log}", str(script)],
                          capture_output=True, text=True)
     print(res.stdout.strip() or res.stderr.strip())
