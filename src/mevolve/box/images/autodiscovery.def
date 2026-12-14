@@ -2,14 +2,23 @@ Bootstrap: docker
 From: python:3.12-slim
 
 # The agent box image for AutoDiscovery (MEvolve #91). Python 3.12, pyarrow and AI2's
-# asta-autodiscovery, pinned; the full resolved set is written to /opt/requirements.lock.
+# asta-autodiscovery 2.0.1, installed from the committed lock (autodiscovery.requirements.lock).
 # The box has no network, so everything fetched at run time is fetched here instead:
 # tiktoken's encodings (token counting), and litellm uses its bundled model price map.
 
+# Build from the repo root: %files copies the lock, the exact package set this image was verified with.
+%files
+    src/mevolve/box/images/autodiscovery.requirements.lock /opt/requirements.pinned
+
 %post
     export PIP_NO_CACHE_DIR=1
-    pip install asta-autodiscovery==2.0.1 pyarrow
+    pip install --no-deps -r /opt/requirements.pinned
+    pip check
     pip freeze > /opt/requirements.lock
+    # The installed set must be exactly the pinned one (%post runs in sh: no process substitution).
+    grep -v '^#' /opt/requirements.pinned | sort > /tmp/pinned.txt
+    sort /opt/requirements.lock > /tmp/installed.txt
+    diff /tmp/pinned.txt /tmp/installed.txt
     # Patch (MEvolve #91): asta-autodiscovery sends a temperature to every non-OpenAI model, and
     # current Claude models reject sampling parameters. The build fails if the patch does not apply.
     LLM=$(python -c "import autodiscovery.llm as m; print(m.__file__)")

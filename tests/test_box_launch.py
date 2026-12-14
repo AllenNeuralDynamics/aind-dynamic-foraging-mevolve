@@ -116,10 +116,11 @@ def _freeze(tmp_path, train=("111", "999"), heldout=("998",)):
     import pandas as pd
     f = tmp_path / "freeze"
     f.mkdir()
-    rows = [{"subject_id": s, "pool": "train"} for s in train] + \
-           [{"subject_id": s, "pool": "heldout"} for s in heldout]
+    rows = [{"subject_id": s, "session_id": f"{s}_a", "pool": "train"} for s in train] + \
+           [{"subject_id": s, "session_id": f"{s}_a", "pool": "heldout"} for s in heldout]
     pd.DataFrame(rows).to_parquet(f / "sessions.parquet")
-    (f / "manifest.json").write_text("{}")
+    digest = hashlib.sha256((f / "sessions.parquet").read_bytes()).hexdigest()
+    (f / "manifest.json").write_text(json.dumps({"files": {"sessions.parquet": digest}}))
     return f
 
 
@@ -223,3 +224,36 @@ def test_recheck_refuses_a_payload_changed_after_submission(tmp_path):
     (d / "mice.csv").write_text("subject_id\n999\n")
     with pytest.raises(ValueError):
         launch.recheck(record, d)
+
+
+# -- Copilot round 2 ----------------------------------------------------------------------------
+
+def test_freeze_sessions_must_match_the_manifest_digest(tmp_path):
+    import pandas as pd
+    d = _payload(tmp_path)
+    _good_lists(d)
+    freeze = _freeze(tmp_path)
+    t = _tiers_with_freeze(tmp_path, freeze)
+    pd.DataFrame([{"subject_id": "111", "session_id": "111_a", "pool": "heldout"}]).to_parquet(
+        freeze / "sessions.parquet")
+    with pytest.raises(ValueError, match="sessions.parquet"):
+        launch.check_tiers(d, t)
+
+
+def test_allowed_sessions_must_belong_to_allowed_mice(tmp_path):
+    d = _payload(tmp_path)
+    freeze = _freeze(tmp_path)
+    t = _tiers_with_freeze(tmp_path, freeze)
+    lists = {"allowed": {"subject_id": ["111"], "session_id": ["111_a"]},
+             "forbidden_subject_ids": ["999", "998"]}
+    (d / "box_lists.json").write_text(json.dumps(lists))
+    launch.check_tiers(d, t)
+    lists["allowed"]["session_id"].append("999_a")        # a held-out mouse's session
+    (d / "box_lists.json").write_text(json.dumps(lists))
+    with pytest.raises(ValueError, match="session"):
+        launch.check_tiers(d, t)
+    t.pop("freeze")                                        # no mapping to check them against
+    lists["allowed"]["session_id"] = ["111_a"]
+    (d / "box_lists.json").write_text(json.dumps(lists))
+    with pytest.raises(ValueError, match="session"):
+        launch.check_tiers(d, t)

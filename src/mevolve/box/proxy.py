@@ -221,7 +221,9 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                                "error": f"{type(e).__name__}: {e}", "cost_usd": 0.0})
                 return self._reply(502, {"error": f"upstream unreachable: {type(e).__name__}"})
             # If the box hangs up, keep reading the reply to the end: it is billed either way.
+            # If the upstream breaks off, bill an upper bound: what was billed is then unknown.
             box_listening = True
+            interrupted = False
             seen = bytearray()
             try:
                 try:
@@ -241,6 +243,8 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                             self.wfile.flush()
                         except OSError:
                             box_listening = False
+            except (http.client.HTTPException, OSError):
+                interrupted = True
             finally:
                 conn.close()
             text = seen.decode("utf-8", "replace")
@@ -260,9 +264,19 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             model = reply_model if reply_model in PRICES else body["model"]
             if urllib.parse.urlsplit(self.path).path in FREE_PATHS:
                 usage = {}
+            billed = usage
+            if interrupted:
+                # Upper bound: every input token (a token is at least one byte of the request)
+                # and the full max_tokens of output.
+                billed = {**usage,
+                          "input_tokens": usage.get("input_tokens") or len(raw),
+                          "output_tokens": max(usage.get("output_tokens", 0),
+                                               int(body.get("max_tokens") or 0))}
             row = {"tag": tag, "model": model, "status": resp.status,
                    "stream": bool(body.get("stream")), "request": _asked(body),
-                   "stop_reason": stop, "usage": usage, "cost_usd": cost_usd(model, usage)}
+                   "stop_reason": stop, "usage": usage, "cost_usd": cost_usd(model, billed)}
+            if interrupted:
+                row.update(interrupted=True, cost_upper_bound=True)
             if resp.status >= 400:
                 row["error"] = text[:1000]
             if not box_listening:

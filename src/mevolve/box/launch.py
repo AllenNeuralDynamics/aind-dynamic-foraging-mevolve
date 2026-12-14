@@ -80,20 +80,26 @@ def check_config(cfg: dict) -> None:
         raise ValueError("the run config names no tiers; add 'tiers', or 'untiered': true")
 
 
-def check_partition(spec: dict, freeze: dict) -> None:
-    """The tier file belongs to this data freeze, and its tiers split each freeze pool exactly."""
+def check_partition(spec: dict, freeze: dict) -> dict[str, str]:
+    """The tier file belongs to this data freeze, and its tiers split each freeze pool exactly.
+    Returns the freeze's session-to-mouse map, read from a sessions table checked against the
+    freeze manifest's own digest."""
     import pandas as pd
     fdir = Path(freeze["dir"])
     digest = _sha256(fdir / "manifest.json")
     if not digest == freeze["manifest_sha256"] == spec.get("freeze_manifest_sha256"):
         raise ValueError("the tier file, the run config and the data freeze name different freeze manifests")
-    sessions = pd.read_parquet(fdir / "sessions.parquet", columns=["subject_id", "pool"])
+    listed = json.loads((fdir / "manifest.json").read_text()).get("files", {}).get("sessions.parquet")
+    if listed != _sha256(fdir / "sessions.parquet"):
+        raise ValueError("the freeze's sessions.parquet differs from the digest in its manifest")
+    sessions = pd.read_parquet(fdir / "sessions.parquet", columns=["subject_id", "session_id", "pool"])
     for pool, tier_names in freeze["pools"].items():
         mice = {str(s) for s in sessions.loc[sessions.pool == pool, "subject_id"]}
         tiers = [_ids(spec[t]) for t in tier_names]
         union = set().union(*tiers)
         if union != mice or sum(map(len, tiers)) != len(union):
             raise ValueError(f"tiers {tier_names} do not split freeze pool '{pool}' exactly")
+    return dict(zip(sessions.session_id.astype(str), sessions.subject_id.astype(str)))
 
 
 def check_tiers(payload: Path, tiers: dict) -> None:
@@ -104,8 +110,7 @@ def check_tiers(payload: Path, tiers: dict) -> None:
     if _sha256(path) != tiers["sha256"]:
         raise ValueError(f"tier file differs from the run config's sha256: {path}")
     spec = json.loads(path.read_text())
-    if "freeze" in tiers:
-        check_partition(spec, tiers["freeze"])
+    owner = check_partition(spec, tiers["freeze"]) if "freeze" in tiers else None
     lists = json.loads((Path(payload) / "box_lists.json").read_text())
     allowed = {str(s) for s in lists["allowed"]["subject_id"]}
     if both := allowed & {str(s) for s in lists["forbidden_subject_ids"]}:
@@ -114,6 +119,12 @@ def check_tiers(payload: Path, tiers: dict) -> None:
         raise ValueError(f"{len(both)} mice are in both the allowed tier and a forbidden tier")
     if allowed != _ids(spec[tiers["allowed"]]):
         raise ValueError(f"payload's allowed mice are not the '{tiers['allowed']}' tier")
+    if sessions := lists["allowed"].get("session_id"):
+        if owner is None:
+            raise ValueError("allowed session IDs need tiers.freeze, to check which mice they belong to")
+        if foreign := [s for s in map(str, sessions) if owner.get(s) not in allowed]:
+            raise ValueError(f"{len(foreign)} allowed session IDs are not sessions of allowed mice, "
+                             f"e.g. {foreign[:3]}")
     missing = set().union(*(_ids(spec[t]) for t in tiers["forbidden"])) - \
         {str(s) for s in lists["forbidden_subject_ids"]}
     if missing:

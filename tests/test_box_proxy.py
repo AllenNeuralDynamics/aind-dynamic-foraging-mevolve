@@ -302,3 +302,48 @@ def test_reply_is_priced_even_if_the_box_hangs_up(tmp_path):
     assert row["usage"]["output_tokens"] == 500
     server.shutdown()
     upstream.close()
+
+
+def test_interrupted_reply_is_billed_at_an_upper_bound(tmp_path):
+    """The upstream sends message_start, then drops the connection: input is known, output is
+    not, so the ledger charges max_tokens of output and marks the row."""
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            event = json.dumps({"type": "message_start", "message": {
+                "model": "claude-opus-5-5", "usage": {"input_tokens": 1000, "output_tokens": 1}}})
+            data = f"event: message_start\ndata: {event}\n\n".encode()
+            self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_RDWR)   # no final chunk: a truncated reply
+
+        def log_message(self, *args):
+            pass
+
+    up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=up.serve_forever, daemon=True).start()
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10)
+    sock = str(tmp_path / "api.sock")
+    server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream=f"http://127.0.0.1:{up.server_address[1]}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    conn = _UnixConnection(sock)
+    conn.request("POST", "/v1/messages", body=json.dumps(_message(stream=True)).encode(),
+                 headers={"content-type": "application/json"})
+    try:
+        conn.getresponse().read()
+    except (http.client.HTTPException, OSError):
+        pass
+    for _ in range(100):
+        if ledger.path.exists() and ledger.path.read_text().strip():
+            break
+        threading.Event().wait(0.05)
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert row["interrupted"] is True and row["cost_upper_bound"] is True
+    assert row["cost_usd"] == pytest.approx(proxy.cost_usd(
+        "claude-opus-5-5", {"input_tokens": 1000, "output_tokens": 100}))
+    server.shutdown()
+    up.shutdown()
