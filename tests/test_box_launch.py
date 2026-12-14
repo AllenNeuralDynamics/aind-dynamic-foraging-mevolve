@@ -263,3 +263,44 @@ def test_allowed_sessions_must_belong_to_allowed_mice(tmp_path):
 def test_the_job_waits_for_the_proxy_before_cleaning_up(tmp_path):
     script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
     assert "kill $PROXY 2>/dev/null; wait $PROXY" in script
+
+
+# -- Copilot round 5 ----------------------------------------------------------------------------
+
+def test_symlinked_file_in_payload_is_refused(tmp_path):
+    # a link passes the digest check on the host, but the box would see whatever it points to later
+    d = _payload(tmp_path)
+    live = tmp_path / "live.csv"
+    live.write_bytes((d / "mice.csv").read_bytes())
+    (d / "mice.csv").unlink()
+    (d / "mice.csv").symlink_to(live)
+    with pytest.raises(ValueError, match="symlink"):
+        launch.verify_payload(d)
+
+
+def test_symlinked_payload_root_is_refused(tmp_path):
+    link = tmp_path / "latest"
+    link.symlink_to(_payload(tmp_path))
+    with pytest.raises(ValueError, match="symlink"):
+        launch.verify_payload(link)
+
+
+def test_launcher_resolves_a_symlinked_payload_root(tmp_path, capsys):
+    link = tmp_path / "latest"
+    link.symlink_to(_payload(tmp_path))
+    cfg = {**_config(tmp_path, link), "untiered": True}
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0
+    script = capsys.readouterr().out
+    assert str(tmp_path / "payload") in script and str(link) not in script
+
+
+def test_staging_copy_dereferences_links(tmp_path):
+    script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
+    assert "cp -rL --no-preserve=mode,ownership" in script
+
+
+def test_inbox_script_ships_with_the_package():
+    import tomllib
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
+    assert "inbox.sh" in pyproject["tool"]["setuptools"]["package-data"]["mevolve.box"]

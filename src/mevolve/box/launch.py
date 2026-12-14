@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -51,9 +52,21 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _symlinks(root: Path) -> list[str]:
+    """The links in a payload tree, the root included. A link passes a digest check on the host but
+    shows the box whatever it points to later, so a payload holds real files only."""
+    found = [str(root)] if root.is_symlink() else []
+    for d, dirs, files in os.walk(root):
+        found += [str(Path(d, n).relative_to(root)) for n in dirs + files if Path(d, n).is_symlink()]
+    return found
+
+
 def verify_payload(payload: Path) -> dict:
-    """Refuse a payload whose files differ from ``manifest.json``, or that holds unlisted files."""
+    """Refuse a payload whose files differ from ``manifest.json``, that holds unlisted files, or that
+    holds symlinks."""
     payload = Path(payload)
+    if links := _symlinks(payload):
+        raise ValueError(f"payload holds symlinks: {links}")
     manifest = json.loads((payload / "manifest.json").read_text())
     listed = manifest["files"]
     present = {str(p.relative_to(payload)) for p in payload.rglob("*") if p.is_file()} - {"manifest.json"}
@@ -177,9 +190,9 @@ set -euo pipefail
 SOCK=$(mktemp -d "${{TMPDIR:-/tmp}}/box-sock.XXXXXX")
 STAGE=$(mktemp -d "${{TMPDIR:-/tmp}}/box-stage.XXXXXX")
 trap 'rm -rf "$SOCK" "$STAGE"' EXIT
-# The box gets a node-local copy of the payload, re-checked against what was checked at submission.
+# The box gets a node-local copy of the payload (links dereferenced), re-checked against what was checked at submission.
 # /allen grants access by ACL with mode 000; a copy keeps the mode, not the ACL, so reset it.
-cp -r --no-preserve=mode,ownership {q(str(cfg['payload']))} "$STAGE/payload"
+cp -rL --no-preserve=mode,ownership {q(str(cfg['payload']))} "$STAGE/payload"
 chmod -R u+rwX,go-rwx "$STAGE/payload"
 {q(py)} {q(str(CODE / 'launch.py'))} --recheck {q(str(host / 'launch.json'))} --payload "$STAGE/payload"
 {q(py)} {q(str(CODE / 'proxy.py'))} --socket "$SOCK/api.sock" --key-file {q(str(cfg['key_file']))} \\
@@ -213,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     cfg = json.loads(a.config.read_text())
     check_config(cfg)
+    cfg["payload"] = str(Path(cfg["payload"]).resolve())   # a symlinked root names its target once
     manifest = verify_payload(Path(cfg["payload"]))
     if "tiers" in cfg:
         check_tiers(Path(cfg["payload"]), cfg["tiers"])
