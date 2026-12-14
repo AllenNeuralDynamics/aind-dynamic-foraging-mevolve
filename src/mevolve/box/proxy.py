@@ -53,6 +53,7 @@ FREE_PATHS = ("/v1/messages/count_tokens",)   # allowed and never billed
 
 _FORWARD_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept")
 _REFUSED_SOURCES = ("url", "file")      # the API fetches a url itself; a file reads uploads
+IMAGE_TOKEN_BOUND = 10_000              # an image costs tokens by its size, not its bytes
 
 
 def _sources(obj):
@@ -91,6 +92,8 @@ def refusal(method: str, path: str, body: dict) -> str | None:
     for src in _sources(body.get("messages")) if body.get("messages") else []:
         if src.get("type") in _REFUSED_SOURCES:
             return f"'{src.get('type')}' content sources are not allowed in the box"
+    if _blocks(body, "document"):
+        return "document blocks are not allowed in the box (their cost has no bound here)"
     for src in _sources(body.get("system")) if isinstance(body.get("system"), list) else []:
         if src.get("type") in _REFUSED_SOURCES:
             return f"'{src.get('type')}' content sources are not allowed in the box"
@@ -194,14 +197,26 @@ def _usage_from_sse(text: str) -> dict:
     return usage
 
 
-def upper_bound_usd(body: dict, raw: bytes, usage: dict | None = None) -> float:
+def _blocks(obj, kind: str) -> int:
+    """How many content blocks of type ``kind`` the body holds, at any depth."""
+    if isinstance(obj, dict):
+        return (obj.get("type") == kind) + sum(_blocks(v, kind) for v in obj.values())
+    if isinstance(obj, list):
+        return sum(_blocks(v, kind) for v in obj)
+    return 0
+
+
+def upper_bound_usd(body: dict, raw: bytes, usage: dict | None = None,
+                    model: str | None = None) -> float:
     """The most a request can cost: every request byte as an input token (a token is at least
-    one byte), or the reported input if larger, and the full max_tokens of output."""
+    one byte) plus IMAGE_TOKEN_BOUND per image, or the reported input if larger, and the full
+    max_tokens of output, at the price of ``model`` (default: the requested one)."""
     usage = usage or {}
+    text_bound = len(raw) + IMAGE_TOKEN_BOUND * _blocks(body.get("messages"), "image")
     bound = {**usage,
-             "input_tokens": max(usage.get("input_tokens", 0), len(raw)),
+             "input_tokens": max(usage.get("input_tokens", 0), text_bound),
              "output_tokens": max(usage.get("output_tokens", 0), int(body.get("max_tokens") or 0))}
-    return cost_usd(body["model"], bound)
+    return cost_usd(model or body["model"], bound)
 
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -339,7 +354,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             if free:
                 actual = 0.0
             elif interrupted:
-                actual = upper_bound_usd(body, raw, usage)
+                actual = upper_bound_usd(body, raw, usage, model)
             else:
                 actual = cost_usd(model, usage)
             close(row, actual)

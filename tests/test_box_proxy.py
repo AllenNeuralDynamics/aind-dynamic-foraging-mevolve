@@ -295,8 +295,8 @@ def test_reply_is_priced_even_if_the_box_hangs_up(tmp_path):
               + f"Content-Length: {len(raw)}\r\n\r\n".encode() + raw)
     s.recv(10)          # read a little, then hang up mid-stream
     s.close()
-    for _ in range(100):
-        if ledger.path.exists() and ledger.path.read_text().strip():
+    for _ in range(100):   # wait for the settle row, not the reservation
+        if ledger.path.exists() and '"settle"' in ledger.path.read_text():
             break
         threading.Event().wait(0.05)
     row = json.loads(ledger.path.read_text().splitlines()[-1])
@@ -424,3 +424,21 @@ def test_free_calls_are_never_billed_even_when_broken_off(tmp_path):
                            b"Content-Length: 1000\r\n\r\n{")
     ledger, row = _call_through(tmp_path, up, path="/v1/messages/count_tokens")
     assert row["cost_usd"] == 0.0 and ledger.total == 0.0
+
+
+# -- Copilot round 4 ----------------------------------------------------------------------------
+
+def test_images_raise_the_bound_and_documents_are_refused():
+    img = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+    plain, with_image = _message(), _message(messages=[{"role": "user", "content": [img]}])
+    raw = json.dumps(with_image).encode()
+    assert proxy.upper_bound_usd(with_image, raw) >= proxy.cost_usd(
+        "claude-opus-5-5", {"input_tokens": proxy.IMAGE_TOKEN_BOUND, "output_tokens": 100})
+    doc = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA"}}
+    assert proxy.refusal("POST", "/v1/messages", _message(messages=[{"role": "user", "content": [doc]}]))
+
+
+def test_the_upper_bound_uses_the_answering_model():
+    body = {**_message(), "model": "claude-haiku-5-5"}
+    raw = json.dumps(body).encode()
+    assert proxy.upper_bound_usd(body, raw, {}, "claude-opus-5-5") > proxy.upper_bound_usd(body, raw)

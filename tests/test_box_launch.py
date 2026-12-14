@@ -59,7 +59,8 @@ def test_sbatch_cuts_the_network_and_never_holds_the_key(tmp_path):
     assert "set -x" not in script
     assert "ANTHROPIC_API_KEY=box-no-key" in script
     assert "BOX_HOME=/box/out/home" in script and "CLAUDE_CONFIG_DIR=/box/out/home/.claude" in script
-    assert f"{tmp_path / 'run' / 'out' / 'tmp'}:/tmp" in script
+    # /tmp is a fresh node-local dir: a reused run dir cannot alias it to host/ or the key dir
+    assert '--bind "$STAGE/tmp":/tmp' in script and "out/tmp" not in script
     assert "#SBATCH --partition=aind" in script and "#SBATCH --mem=16G" in script
 
 

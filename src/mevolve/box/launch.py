@@ -35,7 +35,7 @@ BOX_ENV = {
     "ANTHROPIC_API_KEY": "box-no-key",
     "BOX_HOME": "/box/out/home",        # inbox.sh exports it as HOME: apptainer ignores --env HOME
     "CLAUDE_CONFIG_DIR": "/box/out/home/.claude",
-    "TMPDIR": "/tmp",                   # bound to OUT/tmp; the image's own /tmp is read-only
+    "TMPDIR": "/tmp",                   # a fresh node-local dir; the image's own /tmp is read-only
     "MPLCONFIGDIR": "/box/out/home/.matplotlib",
     "PYTHONNOUSERSITE": "1",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",   # Claude Code: no telemetry or update checks
@@ -186,14 +186,14 @@ chmod -R u+rwX,go-rwx "$STAGE/payload"
   --ledger {q(str(host / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} > {q(str(host / 'proxy.log'))} 2>&1 &
 PROXY=$!
 trap 'kill $PROXY 2>/dev/null; wait $PROXY 2>/dev/null; rm -rf "$SOCK" "$STAGE"' EXIT
-mkdir -p {q(str(out / 'tmp'))}
+mkdir "$STAGE/tmp"
 for _ in $(seq 50); do [ -S "$SOCK/api.sock" ] && break; sleep 0.2; done
 apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none \\
   --bind "$SOCK":/box/sock \\
   --bind {q(str(CODE))}:/box/code:ro \\
   --bind "$STAGE/payload":/box/data:ro \\
   --bind {q(str(out))}:/box/out \\
-  --bind {q(str(out / 'tmp'))}:/tmp \\
+  --bind "$STAGE/tmp":/tmp \\
   --env {q(env_flag)} \\
   {q(str(cfg['image']))} \\
   /bin/bash /box/code/inbox.sh {program}
@@ -217,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
     if "tiers" in cfg:
         check_tiers(Path(cfg["payload"]), cfg["tiers"])
     host = Path(cfg["run_dir"]) / "host"
-    for d in (host, Path(cfg["run_dir"]) / "out" / "tmp"):
+    for d in (host, Path(cfg["run_dir"]) / "out"):
         d.mkdir(parents=True, exist_ok=True)
     (host / "launch.json").write_text(json.dumps({**record(cfg), "payload_files": len(manifest["files"])},
                                                  indent=1))
