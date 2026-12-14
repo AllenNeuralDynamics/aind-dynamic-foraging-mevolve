@@ -434,3 +434,18 @@ def test_a_run_dir_is_claimed_once(tmp_path, monkeypatch):
     assert launch.main([str(tmp_path / "run.json")]) == 0
     with pytest.raises(ValueError, match="already"):
         launch.main([str(tmp_path / "run.json")])
+
+
+# -- Copilot round 9 ----------------------------------------------------------------------------
+
+def test_a_dry_run_leaves_a_claimed_run_alone(tmp_path, monkeypatch):
+    real = launch.subprocess.run
+    monkeypatch.setattr(launch.subprocess, "run",
+                        lambda args, **kw: real(["echo", "123"] if args[0] == "sbatch" else args, **kw))
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True}
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    assert launch.main([str(tmp_path / "run.json")]) == 0
+    record = (tmp_path / "run" / "host" / "launch.json").read_text()
+    with pytest.raises(ValueError, match="already"):
+        launch.main([str(tmp_path / "run.json"), "--dry-run"])
+    assert (tmp_path / "run" / "host" / "launch.json").read_text() == record

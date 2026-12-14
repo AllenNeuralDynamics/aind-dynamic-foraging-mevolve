@@ -584,3 +584,19 @@ def test_upstream_gets_the_body_that_was_checked(box):
     call, upstream, ledger = box()
     call("POST", "/v1/messages", _message())
     assert upstream.requests[0]["body"] == _message()
+
+
+# -- Copilot round 9 ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("split", [{"ephemeral_2h_input_tokens": 1_000_000},           # unknown name
+                                   {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}])
+def test_a_cache_split_that_does_not_add_up_is_not_priceable(split):
+    usage = {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 1_000_000,
+             "cache_creation": split}
+    assert not proxy.priceable(usage)
+
+
+def test_a_cache_split_that_adds_up_is_priceable():
+    usage = {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 3,
+             "cache_creation": {"ephemeral_5m_input_tokens": 1, "ephemeral_1h_input_tokens": 2}}
+    assert proxy.priceable(usage)

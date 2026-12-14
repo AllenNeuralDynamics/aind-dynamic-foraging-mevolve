@@ -57,7 +57,18 @@ def _read_table(path: Path):
     import pandas as pd
     if path.suffix == ".parquet":
         return pd.read_parquet(path)
-    return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",", dtype=str)
+    # IDs as text; measurements keep their types, so 0.999 is a number, not the token "999"
+    return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",",
+                       dtype={c: str for c in ID_COLUMNS})
+
+
+def _parquet_metadata(path: Path) -> str:
+    """The key-value metadata of a Parquet file and of its fields, as text. The serialised Arrow
+    schema is left out: its field names and metadata are read from the schema itself."""
+    import pyarrow.parquet as pq
+    stores = [pq.read_metadata(path).metadata] + [f.metadata for f in pq.read_schema(path)]
+    return _norm("\n".join(x.decode("utf-8", "replace") for md in stores for k, v in (md or {}).items()
+                           if k != b"ARROW:schema" for x in (k, v)))
 
 
 def _pattern(forbidden):
@@ -171,21 +182,26 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
     """Problems with the payload under ``root``; empty when it holds only allowed mice.
 
     A table must have a ``subject_id`` or ``session_id`` column, unless ``id_free`` names it, and
-    every row must carry one of them. Everything else is scanned for held-out mouse IDs: file
-    names; a table's column names, index and other columns (whole numbers by value, text by
-    token); and text files, read as strict UTF-8 (JSON through its parser), with compatibility
+    every row must carry one of them. Everything else is scanned for held-out mouse IDs: file and
+    folder names; Parquet metadata; a table's column names, index and other columns (whole numbers
+    by value, text by token); and text files, read as strict UTF-8 (JSON through its parser), with compatibility
     characters folded and invisible ones removed."""
     import pandas as pd
     allowed = {col: {str(v) for v in vals} for col, vals in allowed.items()}
     pattern = _pattern(forbidden)
     numbers = {int(v) for v in map(str, forbidden) if v.isdigit()}
     problems = check_control_files(root, forbidden)
-    for path in sorted(p for p in Path(root).rglob("*") if p.is_file()):
+    for path in sorted(Path(root).rglob("*")):
         rel = path.relative_to(root)
         if str(rel) in CONTROL:
             continue                    # root control files: checked above, field by field
-        if pattern and (m := pattern.search(_norm(str(rel)))):
-            problems.append(f"{rel}: file name names held-out mouse {m.group(1)}")
+        if pattern and (m := pattern.search(_norm(path.name))):
+            problems.append(f"{rel}: {'folder' if path.is_dir() else 'file'} name names held-out "
+                            f"mouse {m.group(1)}")
+        if path.is_dir():
+            continue
+        if path.suffix == ".parquet" and pattern and (m := pattern.search(_parquet_metadata(path))):
+            problems.append(f"{rel}: Parquet metadata names held-out mouse {m.group(1)}")
         if path.suffix in TABLES:
             table = _read_table(path)
             ids = [c for c in ID_COLUMNS if c in table.columns]

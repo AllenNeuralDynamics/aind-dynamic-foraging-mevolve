@@ -292,6 +292,9 @@ def main(argv: list[str] | None = None) -> int:
     cfg = json.loads(a.config.read_text())
     check_config(cfg)
     cfg["payload"] = str(Path(cfg["payload"]).resolve())   # a symlinked root names its target once
+    if a.dry_run and (Path(cfg["run_dir"]) / "host" / "claim.json").exists():
+        raise ValueError(f"{cfg['run_dir']} was already claimed by a launch: a dry run would "
+                         "overwrite the record its job re-checks against")
     check_fresh_out(cfg["run_dir"])
     manifest = verify_payload(Path(cfg["payload"]))
     if "tiers" in cfg:

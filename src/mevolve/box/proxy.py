@@ -70,6 +70,7 @@ _TOOL_TYPES = (None, "custom")                # no Anthropic-defined or server-s
 _USAGE = {"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
           "cache_creation", "output_tokens_details", "service_tier", "inference_geo", "speed"}
 _COUNTS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+_SPLIT = {"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"}
 
 
 class CapRefused(Exception):
@@ -162,7 +163,7 @@ def _count(usage, key: str) -> int:
 
 def priceable(usage) -> bool:
     """Whether the proxy can price this reply's usage exactly: only known fields, whole counts,
-    an output count, and standard tier and speed."""
+    an output count, a cache-write split that adds up, and standard tier and speed."""
     if not (isinstance(usage, dict) and set(usage) <= _USAGE):
         return False
     if not all(isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool)
@@ -171,8 +172,11 @@ def priceable(usage) -> bool:
     if any(k in usage and _count(usage, k) != usage[k] for k in _COUNTS):
         return False
     split = usage.get("cache_creation", {})
-    if not (isinstance(split, dict) and all(_count(split, k) == v for k, v in split.items())):
+    if not (isinstance(split, dict) and set(split) <= _SPLIT
+            and all(_count(split, k) == v for k, v in split.items())):
         return False
+    if split and sum(split.values()) != usage.get("cache_creation_input_tokens", 0):
+        return False                      # a split that does not add up to the cache writes
     return (usage.get("service_tier", "standard") == "standard"
             and usage.get("speed", "standard") == "standard"
             and usage.get("inference_geo", "global") in GEO_FACTOR)

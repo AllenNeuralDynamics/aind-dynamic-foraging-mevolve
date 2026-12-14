@@ -217,3 +217,31 @@ def test_digests_are_not_scanned_for_ids(tmp_path):
     digest = "ab999cd" + "e" * 57
     d = _control(tmp_path, manifest={"files": {"mice.parquet": digest}, "tier": "discovery"})
     assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []
+
+
+# -- Copilot round 9 ----------------------------------------------------------------------------
+
+def test_directory_names_are_scanned(tmp_path):
+    (tmp_path / "999_score_0.91").mkdir()
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+@pytest.mark.parametrize("where", ["file", "field"])
+def test_parquet_metadata_is_scanned(tmp_path, where):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    table = pa.table({"subject_id": ["111"], "x": [1.0]})
+    if where == "file":
+        table = table.replace_schema_metadata({b"heldout_scores": b"999: 0.91"})
+    else:
+        field = table.schema.field("x").with_metadata({b"note": b"999: 0.91"})
+        table = table.cast(pa.schema([table.schema.field("subject_id"), field]))
+    pq.write_table(table, tmp_path / "t.parquet")
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+def test_csv_measurements_stay_numbers(tmp_path):
+    d = _payload(tmp_path, {"s.csv": "subject_id,score,n\n111,0.999,999.5\n112,0.5,1\n"})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []
+    (tmp_path / "s.csv").write_text("subject_id,nearest\n111,999\n")
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)       # a whole number is still caught
