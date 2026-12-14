@@ -59,7 +59,8 @@ BETA_QUERY = "?beta=true"                     # the SDK's beta client adds it; t
 IMAGE_TOKEN_BOUND = 10_000                    # an image costs tokens by its size, not its bytes
 MAX_REQUEST_BYTES = 32 * 1024 * 1024         # the Messages API's own request size limit
 MAX_HANDLERS = 64                             # open connections from the box; the rest get 503
-UPLOAD_TIMEOUT_S = 60                         # to send a request; replies have no time limit
+UPLOAD_TIMEOUT_S = 60                         # to send a request
+DOWNSTREAM_TIMEOUT_S = 300                    # a box that reads nothing this long has hung up
 
 # What may pass, rather than what may not: anything new to the API is refused until priced here.
 _FORWARD_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept")
@@ -443,7 +444,9 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             if len(raw) < int(length):        # the box hung up mid-body
                 ledger.record({"tag": tag, "status": 400, "refused": "short body", "cost_usd": 0.0})
                 return self._reply(400, {"error": "the body is shorter than its Content-Length"})
-            self.connection.settimeout(None)  # the reply may stream for as long as it takes
+            # The reply may stream for as long as the API takes (upstream reads have no limit), but a
+            # box that stops reading is treated as hung up: the reply is then drained and settled.
+            self.connection.settimeout(DOWNSTREAM_TIMEOUT_S)
             try:
                 body = parse(raw or b"{}")
             except ValueError as e:

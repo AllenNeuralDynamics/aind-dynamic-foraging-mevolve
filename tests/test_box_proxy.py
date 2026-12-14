@@ -773,3 +773,32 @@ def test_handlers_are_bounded(tmp_path, monkeypatch):
         s.close()
     server.shutdown()
     up.close()
+
+
+# -- Copilot round 19 ---------------------------------------------------------------------------
+
+def test_a_box_that_stops_reading_does_not_hold_its_reservation(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "DOWNSTREAM_TIMEOUT_S", 1)
+    big = json.dumps({"type": "message", "model": "claude-opus-5-5", "stop_reason": "end_turn",
+                      "content": [{"type": "text", "text": "x" * 8_000_000}],
+                      "usage": {"input_tokens": 10, "output_tokens": 5}}).encode()
+    up = _upstream_sending(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                           + f"Content-Length: {len(big)}\r\n\r\n".encode() + big)
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10)
+    sock = str(tmp_path / "api.sock")
+    server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream=f"http://127.0.0.1:{up.server_address[1]}")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock)
+    body = json.dumps(_message()).encode()
+    s.sendall(b"POST /v1/messages HTTP/1.0\r\nContent-Type: application/json\r\n"
+              + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)    # and never reads
+    for _ in range(150):
+        if ledger.path.exists() and '"settle"' in ledger.path.read_text():
+            break
+        threading.Event().wait(0.1)
+    rows = [json.loads(x) for x in ledger.path.read_text().splitlines()]
+    assert rows[-1]["kind"] == "settle" and rows[-1]["box_hung_up"] is True and not ledger._open
+    s.close()
+    server.shutdown()
+    up.shutdown()
