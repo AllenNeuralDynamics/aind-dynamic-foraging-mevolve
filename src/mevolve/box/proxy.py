@@ -58,6 +58,8 @@ FREE_PATHS = ("/v1/messages/count_tokens",)   # allowed and never billed
 BETA_QUERY = "?beta=true"                     # the SDK's beta client adds it; the one query allowed
 IMAGE_TOKEN_BOUND = 10_000                    # an image costs tokens by its size, not its bytes
 MAX_REQUEST_BYTES = 32 * 1024 * 1024         # the Messages API's own request size limit
+MAX_HANDLERS = 64                             # open connections from the box; the rest get 503
+UPLOAD_TIMEOUT_S = 60                         # to send a request; replies have no time limit
 
 # What may pass, rather than what may not: anything new to the API is refused until priced here.
 _FORWARD_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept")
@@ -143,7 +145,8 @@ def shape(body, beta: str | None) -> dict:
                 if b["type"] == "tool_result":
                     walk(b.get("content"))
     if isinstance(body, dict):
-        for m in body.get("messages") or []:
+        messages = body.get("messages")
+        for m in messages if isinstance(messages, list) else []:
             if isinstance(m, dict):
                 walk(m.get("content"))
         walk(body.get("system"))
@@ -365,7 +368,33 @@ def _usage_from_sse(text: str) -> dict:
 
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """One thread per connection, at most MAX_HANDLERS at once: the box cannot exhaust the host's
+    threads by opening connections it never finishes."""
     daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._slots = threading.BoundedSemaphore(MAX_HANDLERS)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = UPSTREAM) -> _Server:
@@ -374,6 +403,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"   # close-delimited bodies: a stream needs no length
+        timeout = UPLOAD_TIMEOUT_S        # for the request line, headers and body only
 
         def address_string(self):
             return "box"
@@ -405,7 +435,15 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             if int(length) > MAX_REQUEST_BYTES:
                 ledger.record({"tag": tag, "status": 413, "refused": f"{length} bytes", "cost_usd": 0.0})
                 return self._reply(413, {"error": f"requests are limited to {MAX_REQUEST_BYTES} bytes"})
-            raw = self.rfile.read(int(length))
+            try:
+                raw = self.rfile.read(int(length))
+            except TimeoutError:
+                ledger.record({"tag": tag, "status": 408, "refused": "upload timed out", "cost_usd": 0.0})
+                return self._reply(408, {"error": f"the request did not arrive within {UPLOAD_TIMEOUT_S} s"})
+            if len(raw) < int(length):        # the box hung up mid-body
+                ledger.record({"tag": tag, "status": 400, "refused": "short body", "cost_usd": 0.0})
+                return self._reply(400, {"error": "the body is shorter than its Content-Length"})
+            self.connection.settimeout(None)  # the reply may stream for as long as it takes
             try:
                 body = parse(raw or b"{}")
             except ValueError as e:

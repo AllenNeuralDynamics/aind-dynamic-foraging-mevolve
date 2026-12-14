@@ -722,3 +722,54 @@ def test_the_sdk_beta_query_is_the_one_query_allowed(box):
     call, upstream, ledger = box()
     assert call("POST", "/v1/messages?beta=true", _message())[0] == 200
     assert upstream.requests[0]["path"] == "/v1/messages?beta=true"
+
+
+# -- Copilot round 17 ---------------------------------------------------------------------------
+
+def test_a_non_list_messages_is_refused_on_record(box):
+    call, upstream, ledger = box()
+    status, _ = call("POST", "/v1/messages", _message(messages=7))
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert status == 403 and row["status"] == 403 and row["blocks"] == []
+
+
+def test_a_stalled_upload_times_out(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "UPLOAD_TIMEOUT_S", 1)
+    up = _Upstream()
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10)
+    sock = str(tmp_path / "api.sock")
+    server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream=up.url)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock)
+    s.settimeout(10)
+    s.sendall(b"POST /v1/messages HTTP/1.0\r\nContent-Length: 100\r\n\r\n{")   # 99 bytes never come
+    reply = s.recv(4096)                                    # the proxy answers and hangs up
+    assert reply.startswith(b"HTTP/1.0 408") or reply == b""
+    assert up.requests == []
+    server.shutdown()
+    up.close()
+
+
+def test_handlers_are_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "MAX_HANDLERS", 2)
+    monkeypatch.setattr(proxy, "UPLOAD_TIMEOUT_S", 30)
+    up = _Upstream()
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10)
+    sock = str(tmp_path / "api.sock")
+    server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream=up.url)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    idle = []
+    for _ in range(2):                                      # two connections that never send
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(sock)
+        idle.append(s)
+    threading.Event().wait(0.3)
+    conn = _UnixConnection(sock)
+    conn.request("POST", "/v1/messages", body=json.dumps(_message()).encode(),
+                 headers={"content-type": "application/json"})
+    assert conn.getresponse().status == 503
+    for s in idle:
+        s.close()
+    server.shutdown()
+    up.close()
