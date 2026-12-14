@@ -54,8 +54,8 @@ def check_payload(root: Path, allowed: dict, forbidden) -> list[str]:
     problems = []
     for path in sorted(p for p in Path(root).rglob("*") if p.is_file()):
         rel = path.relative_to(root)
-        if path.name == "box_lists.json":
-            continue                    # the lists themselves name the forbidden mice
+        if path.name in ("box_lists.json", "manifest.json"):
+            continue                    # the lists name the forbidden mice; the manifest holds hex digests
         if path.suffix in TABLES:
             table = _read_table(path)
             for col in ID_COLUMNS:
