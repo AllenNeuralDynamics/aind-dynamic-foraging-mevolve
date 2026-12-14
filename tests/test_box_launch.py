@@ -527,3 +527,19 @@ def test_a_missing_image_is_refused(tmp_path):
     (tmp_path / "img.sif").unlink()
     with pytest.raises(ValueError, match="image"):
         launch.record(cfg)
+
+
+# -- Copilot round 21 ---------------------------------------------------------------------------
+
+def test_inherited_apptainer_controls_are_cleared(tmp_path):
+    # APPTAINER_BIND / _MOUNT / APPTAINERENV_* (and SINGULARITY_*) act even under --containall
+    import subprocess
+    script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
+    line = next(x for x in script.splitlines() if "compgen -e" in x)
+    assert script.index(line) < script.index("apptainer exec")
+    out = subprocess.run(["bash", "-c", line + '; echo "${APPTAINER_BIND-cleared} ${SINGULARITYENV_X-cleared} '
+                                              '${APPTAINERENV_Y-cleared} ${APPTAINER_CACHEDIR-gone}"'],
+                         env={"PATH": "/usr/bin:/bin", "APPTAINER_BIND": "/allen:/leak", "SINGULARITYENV_X": "1",
+                              "APPTAINERENV_Y": "2", "APPTAINER_CACHEDIR": "/c"},
+                         capture_output=True, text=True).stdout.split()
+    assert out == ["cleared", "cleared", "cleared", "/c"]

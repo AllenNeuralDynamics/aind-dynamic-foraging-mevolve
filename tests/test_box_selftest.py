@@ -315,3 +315,20 @@ def test_nested_measurements_are_numbers_and_keys_are_text(tmp_path):
                     "m": pa.array([[("999", 1.0)]], type=pa.map_(pa.string(), pa.float64()))})
     pq.write_table(bad, tmp_path / "t.parquet")
     assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+# -- Copilot round 21 ---------------------------------------------------------------------------
+
+_MOUNTS = ["/", "/box/code", "/box/data", "/box/out", "/box/sock", "/dev", "/dev/mqueue", "/dev/null",
+           "/dev/pts", "/dev/shm", "/etc/group", "/etc/passwd", "/etc/resolv.conf", "/proc", "/sys", "/tmp"]
+
+
+def _mountinfo(points):
+    return "".join(f"{i} 1 0:{i} / {p} rw - fs src rw\n" for i, p in enumerate(points))
+
+
+def test_the_box_mounts_only_what_it_should():
+    assert selftest.check_mounts(_mountinfo(_MOUNTS)) == []
+    problems = selftest.check_mounts(_mountinfo(_MOUNTS + ["/leak"]))
+    assert problems and "/leak" in problems[0]
+    assert selftest.check_mounts(_mountinfo(_MOUNTS + ["/box/data/extra"]))   # nothing under the payload

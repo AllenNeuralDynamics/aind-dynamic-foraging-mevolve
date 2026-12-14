@@ -275,6 +275,9 @@ cp --no-preserve=mode,ownership {q(str(cfg['image']))} "$STAGE/image.sif"
 PROXY=$!
 trap 'kill $PROXY 2>/dev/null || true; wait $PROXY 2>/dev/null || true; rm -rf "$SOCK" "$STAGE"' EXIT
 mkdir "$STAGE/tmp"
+# Apptainer reads binds, mounts and container variables from APPTAINER_* / SINGULARITY_* (and their
+# ENV forms) even under --containall: clear every one, except where it keeps its own cache.
+for v in $(compgen -e); do case "$v" in APPTAINER_CACHEDIR|APPTAINER_TMPDIR|SINGULARITY_CACHEDIR) ;; APPTAINER*|SINGULARITY*) unset "$v" ;; esac; done
 for _ in $(seq 50); do [ -S "$SOCK/api.sock" ] && break; sleep 0.2; done
 apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none \\
   --bind "$SOCK":/box/sock \\

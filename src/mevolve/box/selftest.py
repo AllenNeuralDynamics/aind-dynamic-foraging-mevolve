@@ -9,6 +9,7 @@ Inside the box, before the program starts, the self-test checks:
 
 - **paths**: the host paths that must not be visible (``/allen``, the user's home, the key
   directory) are absent;
+- **mounts**: every mount point is one the box should have (``BOX_MOUNTS``), whatever added it;
 - **network**: an outside address and a DNS lookup both fail;
 - **relay**: the proxy answers through the in-box relay;
 - **key**: no real API key is in the environment.
@@ -303,6 +304,23 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
     return problems
 
 
+# What the box may mount: its own binds, and what Apptainer mounts under --containall (seen on aind
+# nodes, 2026-12-14). Anything else (an inherited APPTAINER_BIND, a site bind) fails the run.
+BOX_MOUNTS = {"/", "/box/code", "/box/data", "/box/out", "/box/sock", "/tmp", "/proc", "/sys", "/dev",
+              "/etc/group", "/etc/passwd", "/etc/resolv.conf", "/etc/hosts", "/etc/hostname",
+              "/etc/localtime"}
+BOX_MOUNT_PREFIXES = ("/dev/", "/proc/", "/sys/")
+
+
+def check_mounts(mountinfo: str | None = None) -> list[str]:
+    """Every mount point in the box is one it should have (from /proc/self/mountinfo)."""
+    if mountinfo is None:
+        mountinfo = Path("/proc/self/mountinfo").read_text()
+    points = {line.split()[4].encode().decode("unicode_escape") for line in mountinfo.splitlines() if line.strip()}
+    return [f"unexpected mount in the box: {p}" for p in sorted(points)
+            if p not in BOX_MOUNTS and not p.startswith(BOX_MOUNT_PREFIXES)]
+
+
 def check_absent(paths) -> list[str]:
     return [f"{p} is visible in the box" for p in paths if os.path.exists(p)]
 
@@ -359,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
         checks["payload"] = check_payload(a.data, allowed, forbidden, load_id_free(a.lists))
     checks |= {
         "paths": check_absent(a.absent),
+        "mounts": check_mounts(),
         "network": check_network(),
         "relay": check_relay(a.relay),
         "key": check_env(),
