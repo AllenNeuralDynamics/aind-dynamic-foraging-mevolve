@@ -4,6 +4,7 @@ import hashlib
 import json
 
 import pytest
+from pathlib import Path
 
 from mevolve.box import launch
 
@@ -25,7 +26,7 @@ def _config(tmp_path, payload):
     key_file = tmp_path / "key"
     key_file.write_text(KEY)
     return {"name": "toy", "image": str(tmp_path / "img.sif"), "payload": str(payload),
-            "out": str(tmp_path / "out"), "cap_usd": 5, "key_file": str(key_file),
+            "run_dir": str(tmp_path / "run"), "cap_usd": 5, "key_file": str(key_file),
             "program": ["auto-discovery", "--n_experiments", "2", "/box/data/mice.csv"],
             "env": {"AUTODISCOVERY_MODEL": "anthropic/claude-opus-5-5"},
             "absent": ["/allen", "/home/someone"],
@@ -59,8 +60,48 @@ def test_sbatch_cuts_the_network_and_never_holds_the_key(tmp_path):
     assert "set -x" not in script
     assert "ANTHROPIC_API_KEY=box-no-key" in script
     assert "BOX_HOME=/box/out/home" in script and "CLAUDE_CONFIG_DIR=/box/out/home/.claude" in script
-    assert f"{tmp_path / 'out' / 'tmp'}:/tmp" in script
+    assert f"{tmp_path / 'run' / 'out' / 'tmp'}:/tmp" in script
     assert "#SBATCH --partition=aind" in script and "#SBATCH --mem=16G" in script
+
+
+def test_host_records_are_not_bound_into_the_box(tmp_path):
+    script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
+    host = tmp_path / "run" / "host"
+    assert f"--ledger {host / 'ledger.jsonl'}" in script
+    assert f"{tmp_path / 'run' / 'out'}:/box/out" in script
+    assert f"{host}:" not in script
+
+
+def _tiers(tmp_path, discovery=("111",), confirmation=("999",)):
+    spec = {"discovery": {"generation": list(discovery)}, "confirmation": list(confirmation),
+            "test": ["998"], "excluded": []}
+    p = tmp_path / "tiers.json"
+    p.write_text(json.dumps(spec))
+    return {"file": str(p), "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+            "allowed": "discovery", "forbidden": ["confirmation", "test", "excluded"]}
+
+
+def test_tier_check_passes_for_the_right_lists(tmp_path):
+    d = _payload(tmp_path)
+    lists = {"allowed": {"subject_id": ["111"]}, "forbidden_subject_ids": ["999", "998"]}
+    (d / "box_lists.json").write_text(json.dumps(lists))
+    launch.check_tiers(d, _tiers(tmp_path))
+
+
+def test_tier_check_refuses_a_wrong_allowed_list(tmp_path):
+    d = _payload(tmp_path)   # its forbidden list lacks the test mouse 998
+    with pytest.raises(ValueError, match="forbidden list misses"):
+        launch.check_tiers(d, _tiers(tmp_path))
+    with pytest.raises(ValueError, match="allowed mice"):
+        launch.check_tiers(d, _tiers(tmp_path, discovery=("111", "112")))
+
+
+def test_tier_check_refuses_a_changed_tier_file(tmp_path):
+    d = _payload(tmp_path)
+    tiers = _tiers(tmp_path)
+    Path(tiers["file"]).write_text("{}")
+    with pytest.raises(ValueError, match="sha256"):
+        launch.check_tiers(d, tiers)
 
 
 def test_program_arguments_are_quoted(tmp_path):

@@ -1,8 +1,8 @@
 """Launch a program in the agent box under Slurm (#91).
 
-A run config (JSON) names the image, the payload, the output directory, the dollar cap, the key
-file, the program and its Slurm size. The launcher checks the payload against its manifest, then
-writes an sbatch script that:
+A run config (JSON) names the image, the payload, the run directory, the dollar cap, the key
+file, the program, its Slurm size and (for tiered data) the tier file. The launcher checks the
+payload against its manifest and the tier file, then writes an sbatch script that:
 
 1. starts the host-side proxy (``proxy.py``) on a unix socket in node-local temp, holding the key;
 2. runs ``apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none`` with
@@ -10,9 +10,11 @@ writes an sbatch script that:
    directory bound in;
 3. inside, ``inbox.sh`` starts the relay, runs the self-test, and only then the program.
 
-The key never enters the script, the box or the Slurm log.
+The run directory has two parts: ``out/`` is bound into the box (read-write); ``host/`` is not, and
+holds what the box must not be able to change: the ledger (and so the dollar cap), the proxy log,
+``launch.json`` and the sbatch script. The key never enters the script, the box or the Slurm log.
 
-    python -m mevolve.box.launch run.json            # write OUT/box.sbatch and submit it
+    python -m mevolve.box.launch run.json            # write RUN/host/box.sbatch and submit it
     python -m mevolve.box.launch run.json --dry-run  # write it and print it, submit nothing
 """
 from __future__ import annotations
@@ -62,9 +64,34 @@ def verify_payload(payload: Path) -> dict:
     return manifest
 
 
+def _ids(tier) -> set[str]:
+    """A tier's subject IDs, whether stored as a list or as named cohorts of lists."""
+    if isinstance(tier, dict):
+        return {str(s) for cohort in tier.values() for s in cohort}
+    return {str(s) for s in tier}
+
+
+def check_tiers(payload: Path, tiers: dict) -> None:
+    """Refuse a payload whose allowed mice are not exactly the allowed tier of the tier file, or
+    whose forbidden list misses a mouse of the other tiers. Independent of the payload's producer."""
+    path = Path(tiers["file"])
+    if _sha256(path) != tiers["sha256"]:
+        raise ValueError(f"tier file differs from the run config's sha256: {path}")
+    spec = json.loads(path.read_text())
+    lists = json.loads((Path(payload) / "box_lists.json").read_text())
+    allowed = {str(s) for s in lists["allowed"]["subject_id"]}
+    if allowed != _ids(spec[tiers["allowed"]]):
+        raise ValueError(f"payload's allowed mice are not the '{tiers['allowed']}' tier")
+    missing = set().union(*(_ids(spec[t]) for t in tiers["forbidden"])) - \
+        {str(s) for s in lists["forbidden_subject_ids"]}
+    if missing:
+        raise ValueError(f"forbidden list misses {len(missing)} mice of tiers {tiers['forbidden']}")
+
+
 def sbatch_script(cfg: dict) -> str:
     """The sbatch script for one box run. ``cfg`` is the run config (see the module doc)."""
-    out = Path(cfg["out"])
+    out = Path(cfg["run_dir"]) / "out"
+    host = Path(cfg["run_dir"]) / "host"
     s = cfg["slurm"]
     env = {**BOX_ENV, **cfg.get("env", {}), "BOX_ABSENT": " ".join(cfg.get("absent", ["/allen"]))}
     env_flag = ",".join(f"{k}={v}" for k, v in env.items())
@@ -81,7 +108,7 @@ def sbatch_script(cfg: dict) -> str:
 set -euo pipefail
 SOCK=$(mktemp -d "${{TMPDIR:-/tmp}}/box-sock.XXXXXX")
 python3 {q(str(CODE / 'proxy.py'))} --socket "$SOCK/api.sock" --key-file {q(str(cfg['key_file']))} \\
-  --ledger {q(str(out / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} > {q(str(out / 'proxy.log'))} 2>&1 &
+  --ledger {q(str(host / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} > {q(str(host / 'proxy.log'))} 2>&1 &
 PROXY=$!
 trap 'kill $PROXY 2>/dev/null; rm -rf "$SOCK"' EXIT
 mkdir -p {q(str(out / 'tmp'))}
@@ -105,18 +132,21 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     cfg = json.loads(a.config.read_text())
     manifest = verify_payload(Path(cfg["payload"]))
-    out = Path(cfg["out"])
-    out.mkdir(parents=True, exist_ok=True)
+    if "tiers" in cfg:
+        check_tiers(Path(cfg["payload"]), cfg["tiers"])
+    host = Path(cfg["run_dir"]) / "host"
+    for d in (host, Path(cfg["run_dir"]) / "out" / "tmp"):
+        d.mkdir(parents=True, exist_ok=True)
     git = subprocess.run(["git", "-C", str(CODE), "rev-parse", "HEAD"], capture_output=True,
                          text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "-C", str(CODE), "status", "--porcelain", "--", "."],
                                 capture_output=True, text=True).stdout.strip())
-    (out / "launch.json").write_text(json.dumps({
+    (host / "launch.json").write_text(json.dumps({
         "config": cfg, "mevolve_git_sha": git, "box_code_dirty": dirty,
         "image_sha256": _sha256(Path(cfg["image"])),
         "payload_manifest_sha256": _sha256(Path(cfg["payload"]) / "manifest.json"),
         "payload_files": len(manifest["files"])}, indent=1))
-    script = out / "box.sbatch"
+    script = host / "box.sbatch"
     script.write_text(sbatch_script(cfg))
     if a.dry_run:
         print(script.read_text())

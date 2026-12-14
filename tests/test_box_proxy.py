@@ -145,6 +145,23 @@ def test_unpriced_model_and_fast_mode_are_refused():
     assert proxy.refusal("POST", "/v1/messages", _message(speed="fast"))
 
 
+@pytest.mark.parametrize("source", [{"type": "url", "url": "https://example.org/x.png"},
+                                    {"type": "file", "file_id": "file_123"}])
+def test_url_and_file_sources_are_refused(source):
+    # The API fetches a url source itself; a file source reads uploads outside the box.
+    block = {"type": "image", "source": source}
+    nested = {"type": "tool_result", "tool_use_id": "t1", "content": [block]}
+    for content in ([block], [nested]):
+        assert proxy.refusal("POST", "/v1/messages",
+                             _message(messages=[{"role": "user", "content": content}]))
+
+
+def test_base64_sources_pass():
+    block = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+    assert proxy.refusal("POST", "/v1/messages",
+                         _message(messages=[{"role": "user", "content": [block]}])) is None
+
+
 # -- cost and cap -----------------------------------------------------------------------------
 
 def test_cost_counts_every_token_kind():
@@ -179,6 +196,16 @@ def test_key_is_injected_and_client_key_is_dropped(box):
     assert row["tag"] == "run1/ep3"
     assert row["usage"]["input_tokens"] == 1000 and row["usage"]["output_tokens"] == 500
     assert row["cost_usd"] == pytest.approx(proxy.cost_usd("claude-opus-5-5", row["usage"]))
+
+
+def test_ledger_records_what_was_asked_and_how_it_ended(box):
+    call, upstream, ledger = box()
+    call("POST", "/v1/messages", _message(temperature=1.0, thinking={"type": "adaptive"},
+                                          output_config={"effort": "low", "format": {"type": "json_schema"}}))
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert row["request"] == {"max_tokens": 100, "temperature": 1.0, "thinking": {"type": "adaptive"},
+                              "effort": "low", "format": "json_schema"}
+    assert "stop_reason" in row
 
 
 def test_streamed_usage_is_counted(box):

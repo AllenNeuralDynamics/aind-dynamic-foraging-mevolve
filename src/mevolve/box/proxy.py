@@ -6,7 +6,11 @@ into the box. The proxy:
 - holds the API key; the box never sees it, and the key it sends is dropped;
 - forwards only ``POST /v1/messages``, and refuses typed (Anthropic-defined or server-side) tools,
   MCP servers, containers and skills, so the model cannot fetch data the box does not hold;
-- prices every response and stops the run at one dollar cap (``Ledger``);
+- prices every response and stops the run at one dollar cap (``Ledger``). The cap is checked before
+  each request, so requests already in flight can take the total a little past it;
+- refuses ``url`` and ``file`` content sources (the API would fetch them itself);
+- logs, per request, the fields that decide cost and behaviour (max_tokens, temperature,
+  thinking, effort, output format) and the reply's stop reason;
 - has no idle timeout: a long streamed answer is not cut off.
 
 Run it on the host, outside the box::
@@ -39,6 +43,28 @@ PRICES = {
 }
 
 _FORWARD_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept")
+_REFUSED_SOURCES = ("url", "file")      # the API fetches a url itself; a file reads uploads
+
+
+def _sources(obj):
+    """Every content-block ``source`` anywhere in the body (messages, tool results, system)."""
+    if isinstance(obj, dict):
+        if isinstance(obj.get("source"), dict):
+            yield obj["source"]
+        for v in obj.values():
+            yield from _sources(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _sources(v)
+
+
+def _asked(body: dict) -> dict:
+    """The request fields that decide cost and behaviour, for the ledger."""
+    oc = body.get("output_config") or {}
+    asked = {"max_tokens": body.get("max_tokens"), "temperature": body.get("temperature"),
+             "thinking": body.get("thinking"), "effort": oc.get("effort"),
+             "format": (oc.get("format") or body.get("output_format") or {}).get("type")}
+    return {k: v for k, v in asked.items() if v is not None}
 _REFUSED_KEYS = ("mcp_servers", "container")
 
 
@@ -53,6 +79,12 @@ def refusal(method: str, path: str, body: dict) -> str | None:
         kind = tool.get("type")
         if kind not in (None, "custom"):
             return f"tool type '{kind}' is not allowed in the box; only custom tools are"
+    for src in _sources(body.get("messages")) if body.get("messages") else []:
+        if src.get("type") in _REFUSED_SOURCES:
+            return f"'{src.get('type')}' content sources are not allowed in the box"
+    for src in _sources(body.get("system")) if isinstance(body.get("system"), list) else []:
+        if src.get("type") in _REFUSED_SOURCES:
+            return f"'{src.get('type')}' content sources are not allowed in the box"
     if body.get("model") not in PRICES:
         return f"model '{body.get('model')}' has no price, so the cap could not count it"
     if body.get("speed") not in (None, "standard"):
@@ -97,7 +129,8 @@ class Ledger:
 
 
 def _usage_from_sse(text: str) -> dict:
-    """Usage of a streamed answer: input counts from message_start, output from message_delta."""
+    """Usage of a streamed answer: input counts from message_start, output from message_delta.
+    The stop reason, from message_delta, is returned under ``_stop_reason``."""
     usage: dict = {}
     for line in text.splitlines():
         if not line.startswith("data:"):
@@ -110,6 +143,8 @@ def _usage_from_sse(text: str) -> dict:
             usage.update(event.get("message", {}).get("usage", {}))
         elif event.get("type") == "message_delta":
             usage.update(event.get("usage", {}))
+            if (event.get("delta") or {}).get("stop_reason"):
+                usage["_stop_reason"] = event["delta"]["stop_reason"]
     return usage
 
 
@@ -183,15 +218,17 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             text = seen.decode("utf-8", "replace")
             if "text/event-stream" in (resp.getheader("content-type") or ""):
                 usage = _usage_from_sse(text)
+                stop = usage.pop("_stop_reason", None)
             else:
                 try:
-                    usage = json.loads(text).get("usage", {}) or {}
+                    reply = json.loads(text)
+                    usage, stop = reply.get("usage", {}) or {}, reply.get("stop_reason")
                 except (json.JSONDecodeError, AttributeError):
-                    usage = {}
+                    usage, stop = {}, None
             model = body["model"]
             row = {"tag": tag, "model": model, "status": resp.status,
-                   "stream": bool(body.get("stream")), "usage": usage,
-                   "cost_usd": cost_usd(model, usage)}
+                   "stream": bool(body.get("stream")), "request": _asked(body),
+                   "stop_reason": stop, "usage": usage, "cost_usd": cost_usd(model, usage)}
             if resp.status >= 400:
                 row["error"] = text[:1000]
             ledger.record(row)
