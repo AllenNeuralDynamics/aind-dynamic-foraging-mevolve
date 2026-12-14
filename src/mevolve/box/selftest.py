@@ -29,6 +29,13 @@ from pathlib import Path
 TABLES = (".parquet", ".csv", ".tsv")
 TEXTS = (".md", ".txt", ".json", ".yaml", ".yml", ".py", ".R", ".ipynb")
 ID_COLUMNS = ("subject_id", "session_id")
+# The root control files are exempt from the ID scan (the lists name the forbidden mice), so they may
+# hold only their own fields: IDs, payload file names and digests.
+CONTROL = {"box_lists.json": ({"allowed", "forbidden_subject_ids"}, {"id_free_tables"}),
+           "manifest.json": ({"files"}, {"tier"})}
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_TIER = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 def load_lists(path: Path) -> tuple[dict[str, set[str]], set[str]]:
@@ -50,6 +57,64 @@ def _read_table(path: Path):
     return pd.read_csv(path, sep="\t" if path.suffix == ".tsv" else ",", dtype=str)
 
 
+def _pattern(forbidden):
+    """A forbidden ID as a whole number-like token, not inside a longer number."""
+    forbidden = sorted({str(v) for v in forbidden})
+    return re.compile(r"(?<![0-9])(" + "|".join(map(re.escape, forbidden)) + r")(?![0-9])") \
+        if forbidden else None
+
+
+def _id_list(v) -> bool:
+    return isinstance(v, list) and all(
+        isinstance(x, (str, int)) and not isinstance(x, bool) and _ID.fullmatch(str(x)) for x in v)
+
+
+def _file_names(root: Path, names) -> bool:
+    """Names of files inside the payload: they carry nothing but the file's own name."""
+    base = Path(root).resolve()
+    return all(isinstance(n, str) and (base / n).resolve().is_relative_to(base) and (base / n).is_file()
+               for n in names)
+
+
+def check_control_files(root: Path, forbidden=()) -> list[str]:
+    """Problems with the root control files: a field they should not have, a value that is not an ID,
+    a payload file name or a digest, or (outside the forbidden list) a held-out mouse ID."""
+    pattern = _pattern(forbidden)
+    problems = []
+    for name, (required, optional) in CONTROL.items():
+        path = Path(root) / name
+        if not path.is_file():
+            continue
+        try:
+            spec = json.loads(path.read_text())
+        except ValueError:
+            problems.append(f"{name}: control file is not JSON")
+            continue
+        if not isinstance(spec, dict) or not required <= set(spec) <= required | optional:
+            problems.append(f"{name}: control file must have fields {sorted(required)}, and may have "
+                            f"{sorted(optional)}, nothing else")
+            continue
+        if name == "box_lists.json":
+            a = spec["allowed"]
+            ok = (isinstance(a, dict) and set(a) <= set(ID_COLUMNS) and all(map(_id_list, a.values()))
+                  and _id_list(spec["forbidden_subject_ids"])
+                  and (isinstance(spec.get("id_free_tables", []), list)
+                       and _file_names(root, spec.get("id_free_tables", []))))
+        else:
+            f = spec["files"]
+            ok = (isinstance(f, dict) and _file_names(root, f)
+                  and all(isinstance(v, str) and _DIGEST.fullmatch(v) for v in f.values())
+                  and (isinstance(spec.get("tier", "x"), str) and _TIER.fullmatch(spec.get("tier", "x"))))
+        if not ok:
+            problems.append(f"{name}: control file holds a value that is not an ID, a payload file "
+                            "name or a digest")
+            continue
+        rest = json.dumps({k: v for k, v in spec.items() if k != "forbidden_subject_ids"})
+        if pattern and (m := pattern.search(rest)):
+            problems.append(f"{name}: control file names held-out mouse {m.group(1)}")
+    return problems
+
+
 def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]:
     """Problems with the payload under ``root``; empty when it holds only allowed mice.
 
@@ -57,14 +122,14 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
     every row must carry one of them; its other text columns are scanned for held-out mouse IDs
     too."""
     allowed = {col: {str(v) for v in vals} for col, vals in allowed.items()}
-    forbidden = {str(v) for v in forbidden}
-    pattern = re.compile(r"(?<![0-9])(" + "|".join(map(re.escape, sorted(forbidden))) + r")(?![0-9])") \
-        if forbidden else None
-    problems = []
+    pattern = _pattern(forbidden)
+    problems = check_control_files(root, forbidden)
     for path in sorted(p for p in Path(root).rglob("*") if p.is_file()):
         rel = path.relative_to(root)
-        if str(rel) in ("box_lists.json", "manifest.json"):
-            continue                    # root control files only: the lists name the forbidden mice
+        if str(rel) in CONTROL:
+            continue                    # root control files: checked above, field by field
+        if pattern and (m := pattern.search(str(rel))):
+            problems.append(f"{rel}: file name names held-out mouse {m.group(1)}")
         if path.suffix in TABLES:
             table = _read_table(path)
             ids = [c for c in ID_COLUMNS if c in table.columns]

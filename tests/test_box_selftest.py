@@ -139,3 +139,40 @@ def test_a_row_with_one_of_the_two_ids_passes(tmp_path):
     d = _payload(tmp_path, {"s.parquet": pd.DataFrame({"subject_id": ["111", None],
                                                        "session_id": ["111_a", "112_a"]})})
     assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []
+
+
+# -- Copilot round 7 ----------------------------------------------------------------------------
+
+LISTS = {"allowed": {"subject_id": ["111", "112"], "session_id": ["111_a", "112_a"]},
+         "forbidden_subject_ids": ["999", "998"]}
+
+
+def _control(tmp_path, lists=None, manifest=None):
+    d = _payload(tmp_path, {"mice.parquet": pd.DataFrame({"subject_id": ["111"]})})
+    (d / "box_lists.json").write_text(json.dumps(lists or LISTS))
+    (d / "manifest.json").write_text(json.dumps(manifest or {"files": {"mice.parquet": "a" * 64},
+                                                             "tier": "discovery"}))
+    return d
+
+
+def test_valid_control_files_pass(tmp_path):
+    assert selftest.check_payload(_control(tmp_path), ALLOWED, FORBIDDEN) == []
+
+
+@pytest.mark.parametrize("lists,manifest", [
+    ({**LISTS, "heldout_scores": {"999": 0.91}}, None),                       # extra field
+    ({**LISTS, "allowed": {**LISTS["allowed"], "score": ["0.91"]}}, None),    # extra ID column
+    ({**LISTS, "forbidden_subject_ids": ["999 scored 0.91"]}, None),          # free text as an ID
+    ({**LISTS, "id_free_tables": [{"999": 0.91}]}, None),                     # not a file name
+    (None, {"files": {"mice.parquet": "a" * 64}, "tier": "discovery", "notes": "999: 0.91"}),
+    (None, {"files": {"mice.parquet": "999 scored 0.91"}, "tier": "discovery"}),
+    (None, {"files": {"mice.parquet": "a" * 64}, "tier": "999 scored 0.91"}),
+])
+def test_control_files_carry_only_their_fields(tmp_path, lists, manifest):
+    problems = selftest.check_payload(_control(tmp_path, lists, manifest), ALLOWED, FORBIDDEN)
+    assert problems and all("control" in p for p in problems)
+
+
+def test_file_name_naming_a_forbidden_mouse_fails(tmp_path):
+    d = _payload(tmp_path, {"999_notes.md": "nothing here"})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN)

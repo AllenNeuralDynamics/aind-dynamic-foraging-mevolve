@@ -15,8 +15,8 @@ in an Apptainer box whose only data are the files it may see.
 | Box | `apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none`. No /allen, no home, no network. Bound in: the payload (read-only), the box code (read-only), the output directory and the proxy socket. |
 | Proxy (host) | The only way out. A unix socket holding the API key outside the box. Allows only `POST /v1/messages`; refuses typed and server tools, MCP, containers, and url or file sources. Prices every reply and stops at one dollar cap. |
 | Relay (box) | `127.0.0.1:8765` → the socket. Programs use `ANTHROPIC_BASE_URL`. |
-| Self-test (box) | Before the program starts, checks that: every table's IDs are in the allowed lists; no text names a held-out mouse; outside paths are absent; the network fails; the relay answers; no real key is present. |
-| Launcher (host) | Checks the payload against its manifest. Checks the allowed and forbidden lists against the tier file itself (sha256-pinned), independent of the producer. Keeps the ledger and logs in `host/`, which is not bound, so the box cannot reset its own cap. |
+| Self-test (box) | Before the program starts, checks that: every table row carries an allowed ID; no text or file name names a held-out mouse; the control files hold only IDs, file names and digests; outside paths are absent; the network fails; the relay answers; no real key is present. |
+| Launcher (host) | Checks the payload against its manifest. Checks the allowed and forbidden lists against the tier file itself (sha256-pinned), independent of the producer. Refuses a payload with symlinks and a run whose `out/` is not empty. Keeps the ledger and logs in `host/`, which is not bound, so the box cannot reset its own cap. |
 
 Each study owns its payload and its program (MEvolve ADR 0002). The box is the same for all.
 

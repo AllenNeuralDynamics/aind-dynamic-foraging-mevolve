@@ -304,3 +304,45 @@ def test_inbox_script_ships_with_the_package():
     import tomllib
     pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
     assert "inbox.sh" in pyproject["tool"]["setuptools"]["package-data"]["mevolve.box"]
+
+
+# -- Copilot round 7 ----------------------------------------------------------------------------
+
+def test_reused_output_is_refused(tmp_path):
+    # an earlier run's out/ (perhaps on a higher tier) would be bound read-write into the new box
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True}
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0     # a fresh run dir is fine
+    assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0     # so is a dry run's empty out/
+    (tmp_path / "run" / "out" / "results").mkdir()
+    (tmp_path / "run" / "out" / "results" / "scores.csv").write_text("subject_id,score\n999,0.9\n")
+    with pytest.raises(ValueError, match="not empty"):
+        launch.main([str(tmp_path / "run.json"), "--dry-run"])
+
+
+def test_recheck_refuses_output_written_after_submission(tmp_path):
+    d = _payload(tmp_path)
+    cfg = {**_config(tmp_path, d), "untiered": True}
+    rec = launch.record(cfg)
+    (tmp_path / "run" / "out").mkdir(parents=True)
+    launch.recheck(rec, d)
+    (tmp_path / "run" / "out" / "old.csv").write_text("x\n")
+    with pytest.raises(ValueError, match="not empty"):
+        launch.recheck(rec, d)
+
+
+def test_forbidden_list_holds_only_the_forbidden_tiers(tmp_path):
+    d = _payload(tmp_path)
+    lists = {"allowed": {"subject_id": ["111"]}, "forbidden_subject_ids": ["999", "998", "0.91"]}
+    (d / "box_lists.json").write_text(json.dumps(lists))
+    with pytest.raises(ValueError, match="not in the forbidden tiers"):
+        launch.check_tiers(d, _tiers(tmp_path))
+
+
+def test_launcher_runs_as_a_script(tmp_path):
+    # the job runs launch.py by path, outside the package, even in isolated mode
+    import subprocess
+    import sys
+    res = subprocess.run([sys.executable, "-I", str(Path(launch.__file__)), "--help"],
+                         capture_output=True, text=True, cwd=tmp_path)
+    assert res.returncode == 0, res.stderr

@@ -30,6 +30,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+try:
+    from . import selftest
+except ImportError:                     # run as a script in the job
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import selftest
+
 CODE = Path(__file__).resolve().parent
 BOX_ENV = {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8765",
@@ -67,6 +73,8 @@ def verify_payload(payload: Path) -> dict:
     payload = Path(payload)
     if links := _symlinks(payload):
         raise ValueError(f"payload holds symlinks: {links}")
+    if problems := selftest.check_control_files(payload):
+        raise ValueError(f"payload control files: {problems}")
     manifest = json.loads((payload / "manifest.json").read_text())
     listed = manifest["files"]
     present = {str(p.relative_to(payload)) for p in payload.rglob("*") if p.is_file()} - {"manifest.json"}
@@ -142,6 +150,17 @@ def check_tiers(payload: Path, tiers: dict) -> None:
         {str(s) for s in lists["forbidden_subject_ids"]}
     if missing:
         raise ValueError(f"forbidden list misses {len(missing)} mice of tiers {tiers['forbidden']}")
+    if extra := {str(s) for s in lists["forbidden_subject_ids"]} - \
+            set().union(*(_ids(spec[t]) for t in tiers["forbidden"])):
+        raise ValueError(f"forbidden list holds {len(extra)} IDs not in the forbidden tiers")
+
+
+def check_fresh_out(run_dir) -> None:
+    """Refuse a run whose ``out/`` already holds files: it is bound read-write into the box, and an
+    earlier run's tables or scores (perhaps on another tier) would bypass the payload checks."""
+    out = Path(run_dir) / "out"
+    if out.is_dir() and any(out.iterdir()):
+        raise ValueError(f"{out} is not empty: use a new run_dir")
 
 
 def record(cfg: dict) -> dict:
@@ -159,6 +178,7 @@ def record(cfg: dict) -> dict:
 
 def recheck(rec: dict, payload: Path) -> None:
     """Refuse a payload copy that differs from what was checked at submission."""
+    check_fresh_out(rec["config"]["run_dir"])
     if _sha256(Path(payload) / "manifest.json") != rec["payload_manifest_sha256"]:
         raise ValueError("payload manifest changed after submission")
     verify_payload(payload)
@@ -227,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = json.loads(a.config.read_text())
     check_config(cfg)
     cfg["payload"] = str(Path(cfg["payload"]).resolve())   # a symlinked root names its target once
+    check_fresh_out(cfg["run_dir"])
     manifest = verify_payload(Path(cfg["payload"]))
     if "tiers" in cfg:
         check_tiers(Path(cfg["payload"]), cfg["tiers"])
