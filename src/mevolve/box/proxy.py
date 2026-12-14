@@ -4,15 +4,18 @@ The box runs with no network. Its only way out is this proxy, reached through a 
 into the box. The proxy:
 
 - holds the API key; the box never sees it, and the key it sends is dropped;
-- forwards only ``POST /v1/messages``, and refuses typed (Anthropic-defined or server-side) tools,
-  MCP servers, containers and skills, so the model cannot fetch data the box does not hold;
+- forwards only ``POST /v1/messages`` (and the free count_tokens), to that exact path, with the
+  body it checked, serialised again (duplicate keys and NaN are refused);
+- lets through only known request fields, beta headers, content blocks (base64 images only) and
+  custom tools, so the model cannot fetch data the box does not hold and every request has a price;
 - reserves an upper-bound charge before each paid request and settles it when the reply ends
-  (``Ledger``), so the record never shows less than was spent, even if the proxy is killed; an
-  incomplete reply (broken off, short of its length, a stream without message_stop) is billed at
-  the upper bound; the run stops at one dollar cap, checked before each request;
-- refuses ``url`` and ``file`` content sources (the API would fetch them itself);
+  (``Ledger``), so the record never shows less than was spent, even if the proxy is killed; a reply
+  that is incomplete (broken off, short of its length, a stream without message_stop, a malformed
+  event) or whose usage it cannot price is billed at the upper bound;
+- admits a request only if spend, open reservations included, plus its bound stays within the
+  dollar cap; a request that would fit once replies in flight settle waits for them;
 - logs, per request, the fields that decide cost and behaviour (max_tokens, temperature,
-  thinking, effort, output format) and the reply's stop reason;
+  thinking, effort, output format, field names, beta header) and the reply's stop reason;
 - has no idle timeout: a long streamed answer is not cut off.
 
 Run it on the host, outside the box::
@@ -40,32 +43,55 @@ TAG_HEADER = "x-mevolve-tag"
 
 # Dollars per million tokens, from Anthropic's price list as cached on 2026-11-03 (the claude-api
 # skill). Cache writes: 1.25x input for the 5-minute cache, 2x for the 1-hour cache. Check before a
-# large run.
+# large run. One rate card per model: Haiku 5.5 is left out, since its prompts above 100K tokens
+# cost 5x.
 PRICES = {
     "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00,
                         "cache_write_1h": 8.00},
     "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50,
                           "cache_write_1h": 4.00},
-    "claude-haiku-5-5": {"input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write": 0.125,
-                         "cache_write_1h": 0.20},
 }
+GEO_FACTOR = {"global": 1.0, "us": 1.1}        # US-only inference costs 1.1x
+PATH = "/v1/messages"
 FREE_PATHS = ("/v1/messages/count_tokens",)   # allowed and never billed
+IMAGE_TOKEN_BOUND = 10_000                    # an image costs tokens by its size, not its bytes
 
+# What may pass, rather than what may not: anything new to the API is refused until priced here.
 _FORWARD_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept")
-_REFUSED_SOURCES = ("url", "file")      # the API fetches a url itself; a file reads uploads
-IMAGE_TOKEN_BOUND = 10_000              # an image costs tokens by its size, not its bytes
+_BETAS = {"structured-outputs-2025-11-13"}    # litellm adds it to requests with an output format
+_KEYS = {"model", "messages", "system", "max_tokens", "metadata", "stop_sequences", "stream",
+         "temperature", "top_p", "top_k", "tools", "tool_choice", "thinking", "output_config",
+         "output_format"}
+_SUBKEYS = {"output_config": {"effort", "format"}, "metadata": {"user_id"}}
+_BLOCKS = {"text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"}
+_RESULT_BLOCKS = {"text", "image"}
+_TOOL_TYPES = (None, "custom")                # no Anthropic-defined or server-side tools
+# The usage fields a reply may carry for the proxy to price it; anything else bills the upper bound.
+_USAGE = {"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens",
+          "cache_creation", "output_tokens_details", "service_tier", "inference_geo", "speed"}
+_COUNTS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
-def _sources(obj):
-    """Every content-block ``source`` anywhere in the body (messages, tool results, system)."""
-    if isinstance(obj, dict):
-        if isinstance(obj.get("source"), dict):
-            yield obj["source"]
-        for v in obj.values():
-            yield from _sources(v)
-    elif isinstance(obj, list):
-        for v in obj:
-            yield from _sources(v)
+class CapRefused(Exception):
+    """A paid request the cap cannot take: it could never fit, or not within the wait."""
+
+
+def parse(raw: bytes):
+    """The request body as JSON, refusing duplicate keys and NaN or Infinity: what the proxy checks
+    must be what goes upstream."""
+    def pairs(items):
+        if len({k for k, _ in items}) != len(items):
+            raise ValueError("duplicate keys")
+        return dict(items)
+
+    def constant(name):
+        raise ValueError(f"{name} is not JSON")
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
+
+
+def wire(body: dict) -> bytes:
+    """The bytes the proxy sends upstream: the checked body, serialised again."""
+    return json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
 def _asked(body: dict) -> dict:
@@ -75,33 +101,81 @@ def _asked(body: dict) -> dict:
              "thinking": body.get("thinking"), "effort": oc.get("effort"),
              "format": (oc.get("format") or body.get("output_format") or {}).get("type")}
     return {k: v for k, v in asked.items() if v is not None}
-_REFUSED_KEYS = ("mcp_servers", "container", "fallbacks")   # fallbacks: another model could answer
 
 
-def refusal(method: str, path: str, body: dict) -> str | None:
+def _content_refusal(content, allowed=_BLOCKS) -> str | None:
+    """Why message content is refused: a block type outside ``allowed``, or an image that the API
+    would fetch (url) or read from uploads (file). Tool inputs are the model's own JSON, not read."""
+    if isinstance(content, str):
+        return None
+    if not isinstance(content, list):
+        return "message content must be text or a list of blocks"
+    for block in content:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind not in allowed:
+            return f"content block type {kind!r} is not allowed in the box"
+        if kind == "image" and not (isinstance(block.get("source"), dict)
+                                    and block["source"].get("type") == "base64"):
+            return "only base64 image sources are allowed in the box"
+        if kind == "tool_result" and (why := _content_refusal(block.get("content", ""), _RESULT_BLOCKS)):
+            return why
+    return None
+
+
+def refusal(method: str, path: str, body, beta: str | None = None) -> str | None:
     """Return why the request is refused, or None when it may go upstream."""
-    if method != "POST" or urllib.parse.urlsplit(path).path not in ("/v1/messages",) + FREE_PATHS:
-        return f"only POST /v1/messages (and count_tokens) is allowed, not {method} {path}"
-    for key in _REFUSED_KEYS:
-        if key in body:
-            return f"'{key}' is not allowed in the box"
-    for tool in body.get("tools") or []:
-        kind = tool.get("type")
-        if kind not in (None, "custom"):
-            return f"tool type '{kind}' is not allowed in the box; only custom tools are"
-    for src in _sources(body.get("messages")) if body.get("messages") else []:
-        if src.get("type") in _REFUSED_SOURCES:
-            return f"'{src.get('type')}' content sources are not allowed in the box"
-    if _blocks(body, "document"):
-        return "document blocks are not allowed in the box (their cost has no bound here)"
-    for src in _sources(body.get("system")) if isinstance(body.get("system"), list) else []:
-        if src.get("type") in _REFUSED_SOURCES:
-            return f"'{src.get('type')}' content sources are not allowed in the box"
+    if method != "POST" or path not in (PATH,) + FREE_PATHS:
+        return f"only POST {PATH} (and count_tokens) is allowed, not {method} {path}"
+    if not isinstance(body, dict):
+        return "the body must be a JSON object"
+    if extra := sorted(set(body) - _KEYS):
+        return f"request fields {extra} are not allowed in the box"
+    for key, sub in _SUBKEYS.items():
+        if key in body and not (isinstance(body[key], dict) and set(body[key]) <= sub):
+            return f"'{key}' may hold only {sorted(sub)} in the box"
+    for b in (x.strip() for x in (beta or "").split(",")):
+        if b and b not in _BETAS:
+            return f"beta '{b}' is not allowed in the box"
+    tools = body.get("tools") or []
+    if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        return "tools must be a list of tool definitions"
+    for tool in tools:
+        if tool.get("type") not in _TOOL_TYPES:
+            return f"tool type '{tool.get('type')}' is not allowed in the box; only custom tools are"
+    messages = body.get("messages") or []
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        return "messages must be a list of messages"
+    for m in messages:
+        if why := _content_refusal(m.get("content", "")):
+            return why
+    if "system" in body and (why := _content_refusal(body["system"], {"text"})):
+        return f"system: {why}"
     if body.get("model") not in PRICES:
         return f"model '{body.get('model')}' has no price, so the cap could not count it"
-    if body.get("speed") not in (None, "standard"):
-        return f"speed '{body.get('speed')}' is not allowed"
     return None
+
+
+def _count(usage, key: str) -> int:
+    v = usage.get(key, 0) if isinstance(usage, dict) else 0
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
+def priceable(usage) -> bool:
+    """Whether the proxy can price this reply's usage exactly: only known fields, whole counts,
+    an output count, and standard tier and speed."""
+    if not (isinstance(usage, dict) and set(usage) <= _USAGE):
+        return False
+    if not all(isinstance(usage.get(k), int) and not isinstance(usage.get(k), bool)
+               for k in ("input_tokens", "output_tokens")):
+        return False
+    if any(k in usage and _count(usage, k) != usage[k] for k in _COUNTS):
+        return False
+    split = usage.get("cache_creation", {})
+    if not (isinstance(split, dict) and all(_count(split, k) == v for k, v in split.items())):
+        return False
+    return (usage.get("service_tier", "standard") == "standard"
+            and usage.get("speed", "standard") == "standard"
+            and usage.get("inference_geo", "global") in GEO_FACTOR)
 
 
 def cost_usd(model: str, usage: dict) -> float:
@@ -115,86 +189,8 @@ def cost_usd(model: str, usage: dict) -> float:
         writes = usage.get("cache_creation_input_tokens", 0) * p["cache_write"]
     return (usage.get("input_tokens", 0) * p["input"]
             + usage.get("output_tokens", 0) * p["output"]
-            + usage.get("cache_read_input_tokens", 0) * p["cache_read"] + writes) / 1e6
-
-
-class Ledger:
-    """Append-only record of every request, and the run's dollar cap.
-
-    A paid request is **reserved** before it goes upstream, at an upper bound, and **settled** when
-    its reply ends: the settle row carries the difference (``cost_usd``) and the real charge
-    (``actual_usd``). ``total`` is the sum of every row, so it never shows less than was spent: a
-    reservation the proxy did not live to settle stays in it, also after a restart (the file is
-    re-read). The cap is checked against ``total`` minus the reservations this process still has
-    open, so replies in flight can take spend a little past the cap.
-    """
-
-    def __init__(self, path: Path, cap_usd: float):
-        self.path = Path(path)
-        self.cap_usd = float(cap_usd)
-        self._lock = threading.Lock()
-        self._open: dict[str, float] = {}
-        self.total = 0.0
-        if self.path.exists():
-            for line in self.path.read_text().splitlines():
-                if line.strip():
-                    self.total += json.loads(line).get("cost_usd", 0.0)
-
-    def allows(self) -> bool:
-        return self.total - sum(self._open.values()) < self.cap_usd
-
-    def record(self, row: dict) -> None:
-        with self._lock:
-            self.total += row.get("cost_usd", 0.0)
-            with self.path.open("a") as f:
-                f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **row,
-                                    "total_usd": round(self.total, 6)}) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-
-    def reserve(self, row: dict, upper_usd: float) -> str:
-        """Record an upper-bound charge before a paid request goes upstream; return its id."""
-        rid = uuid.uuid4().hex
-        self.record({"kind": "reserve", "id": rid, **row, "cost_usd": upper_usd})
-        with self._lock:
-            self._open[rid] = upper_usd
-        return rid
-
-    def settle(self, rid: str, row: dict, actual_usd: float) -> None:
-        """Replace a reservation by the real charge."""
-        with self._lock:
-            upper = self._open.pop(rid)
-        self.record({"kind": "settle", "id": rid, **row, "actual_usd": actual_usd,
-                     "cost_usd": actual_usd - upper})
-
-
-def _usage_from_sse(text: str) -> dict:
-    """Usage of a streamed answer: input counts from message_start, output from message_delta.
-    The stop reason, from message_delta, is returned under ``_stop_reason``; ``_complete`` says
-    whether the stream reached message_stop without an error event."""
-    usage: dict = {"_complete": False}
-    for line in text.splitlines():
-        if not line.startswith("data:"):
-            continue
-        try:
-            event = json.loads(line[5:])
-        except json.JSONDecodeError:
-            continue
-        if event.get("type") == "message_start":
-            usage.update(event.get("message", {}).get("usage", {}))
-            if event.get("message", {}).get("model"):
-                usage["_model"] = event["message"]["model"]
-        elif event.get("type") == "message_delta":
-            usage.update(event.get("usage", {}))
-            if (event.get("delta") or {}).get("stop_reason"):
-                usage["_stop_reason"] = event["delta"]["stop_reason"]
-        elif event.get("type") == "message_stop":
-            usage["_complete"] = not usage.get("_error")
-        elif event.get("type") == "error":
-            usage["_error"] = True
-            usage["_complete"] = False
-    usage.pop("_error", None)
-    return usage
+            + usage.get("cache_read_input_tokens", 0) * p["cache_read"]
+            + writes) / 1e6 * GEO_FACTOR[usage.get("inference_geo", "global")]
 
 
 def _blocks(obj, kind: str) -> int:
@@ -206,17 +202,112 @@ def _blocks(obj, kind: str) -> int:
     return 0
 
 
-def upper_bound_usd(body: dict, raw: bytes, usage: dict | None = None,
-                    model: str | None = None) -> float:
-    """The most a request can cost: every request byte as an input token (a token is at least
-    one byte) plus IMAGE_TOKEN_BOUND per image, or the reported input if larger, and the full
-    max_tokens of output, at the price of ``model`` (default: the requested one)."""
-    usage = usage or {}
-    text_bound = len(raw) + IMAGE_TOKEN_BOUND * _blocks(body.get("messages"), "image")
-    bound = {**usage,
-             "input_tokens": max(usage.get("input_tokens", 0), text_bound),
-             "output_tokens": max(usage.get("output_tokens", 0), int(body.get("max_tokens") or 0))}
-    return cost_usd(model or body["model"], bound)
+def upper_bound_usd(body: dict, sent: bytes, usage=None, model: str | None = None) -> float:
+    """The most a request can cost: every byte sent as an input token at the dearest input rate (a
+    1-hour cache write; a token is at least one byte) plus IMAGE_TOKEN_BOUND per image, or the
+    reported prompt if larger; the full max_tokens of output, or the reported output if larger; at
+    the price of ``model`` (default: the requested one), with US-only inference."""
+    p = PRICES[model or body["model"]]
+    prompt = max(len(sent) + IMAGE_TOKEN_BOUND * _blocks(body.get("messages"), "image"),
+                 sum(_count(usage, k) for k in _COUNTS if k != "output_tokens"))
+    output = max(int(body.get("max_tokens") or 0), _count(usage, "output_tokens"))
+    rate_in = max(p["input"], p["cache_write"], p["cache_write_1h"])
+    return (prompt * rate_in + output * p["output"]) / 1e6 * max(GEO_FACTOR.values())
+
+
+class Ledger:
+    """Append-only record of every request, and the run's dollar cap.
+
+    A paid request is **reserved** before it goes upstream, at an upper bound, and **settled** when
+    its reply ends: the settle row carries the difference (``cost_usd``) and the real charge
+    (``actual_usd``). ``total`` is the sum of every row, so it never shows less than was spent: a
+    reservation the proxy did not live to settle stays in it, also after a restart (the file is
+    re-read). A request is admitted only if ``total``, open reservations included, plus its own
+    bound stays within the cap, so spend never passes the cap. When only replies in flight stand in
+    the way, it waits for them to settle; when even settled spend leaves no room, it is refused.
+    """
+
+    def __init__(self, path: Path, cap_usd: float):
+        self.path = Path(path)
+        self.cap_usd = float(cap_usd)
+        self._lock = threading.Condition()
+        self._open: dict[str, float] = {}
+        self.total = 0.0
+        if self.path.exists():
+            for line in self.path.read_text().splitlines():
+                if line.strip():
+                    self.total += json.loads(line).get("cost_usd", 0.0)
+
+    def _write(self, row: dict) -> None:
+        self.total += row.get("cost_usd", 0.0)
+        with self.path.open("a") as f:
+            f.write(json.dumps({"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **row,
+                                "total_usd": round(self.total, 6)}) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def record(self, row: dict) -> None:
+        with self._lock:
+            self._write(row)
+
+    def reserve(self, row: dict, upper_usd: float, wait_s: float = 300.0) -> str:
+        """Record an upper-bound charge before a paid request goes upstream; return its id. Raise
+        ``CapRefused`` if it cannot fit within the cap, now or after ``wait_s`` seconds."""
+        deadline = time.monotonic() + wait_s
+        with self._lock:
+            while self.total + upper_usd > self.cap_usd:
+                if self.total - sum(self._open.values()) + upper_usd > self.cap_usd:
+                    raise CapRefused(f"dollar cap reached: {self.total:.4f} of {self.cap_usd} USD spent "
+                                     f"or reserved, and this request may cost up to {upper_usd:.4f}")
+                if (left := deadline - time.monotonic()) <= 0:
+                    raise CapRefused("cap busy: replies in flight hold the rest of the cap; retry")
+                self._lock.wait(left)
+            rid = uuid.uuid4().hex
+            self._write({"kind": "reserve", "id": rid, **row, "cost_usd": upper_usd})
+            self._open[rid] = upper_usd
+            return rid
+
+    def settle(self, rid: str, row: dict, actual_usd: float) -> None:
+        """Replace a reservation by the real charge, and wake requests waiting for room."""
+        with self._lock:
+            upper = self._open.pop(rid)
+            self._write({"kind": "settle", "id": rid, **row, "actual_usd": actual_usd,
+                         "cost_usd": actual_usd - upper})
+            self._lock.notify_all()
+
+
+def _usage_from_sse(text: str) -> dict:
+    """Usage of a streamed answer: input counts from message_start, output from message_delta.
+    The stop reason, from message_delta, is returned under ``_stop_reason``; ``_complete`` says
+    whether the stream reached message_stop with no error and no malformed event. Lines end at LF
+    (an event stream's CR LF or LF), never at other Unicode line breaks inside the data."""
+    usage: dict = {"_complete": False}
+    bad = False
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        if not line.startswith("data:"):
+            continue
+        try:
+            event = json.loads(line[5:])
+            kind = event["type"]
+            if kind == "message_start":
+                msg = event["message"]
+                usage.update(msg.get("usage", {}))
+                if msg.get("model"):
+                    usage["_model"] = msg["model"]
+            elif kind == "message_delta":
+                usage.update(event.get("usage", {}))
+                if (event.get("delta") or {}).get("stop_reason"):
+                    usage["_stop_reason"] = event["delta"]["stop_reason"]
+            elif kind == "message_stop":
+                usage["_complete"] = not bad
+            elif kind == "error":
+                bad = True
+        except (ValueError, KeyError, TypeError, AttributeError):
+            bad = True                    # a line the proxy cannot read: the count may be wrong
+        if bad:
+            usage["_complete"] = False
+    return usage
 
 
 class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -246,45 +337,66 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
 
         def do_GET(self):
             if self.path == "/_box/health":
-                self._reply(200, {"ok": True, "spent_usd": round(ledger.total, 6),
+                self._reply(200, {"ok": True, "spent_or_reserved_usd": round(ledger.total, 6),
                                   "cap_usd": ledger.cap_usd})
             else:
-                self._reply(403, {"error": f"only POST /v1/messages is allowed, not GET {self.path}"})
+                self._reply(403, {"error": f"only POST {PATH} is allowed, not GET {self.path}"})
 
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-            try:
-                body = json.loads(raw or b"{}")
-            except json.JSONDecodeError:
-                return self._reply(400, {"error": "body is not JSON"})
             tag = self.headers.get(TAG_HEADER)
-            why = refusal("POST", self.path, body)
+            try:
+                body = parse(raw or b"{}")
+            except ValueError as e:
+                ledger.record({"tag": tag, "status": 400, "refused": f"body: {e}", "cost_usd": 0.0})
+                return self._reply(400, {"error": f"body is not plain JSON: {e}"})
+            beta = self.headers.get("anthropic-beta")
+            why = refusal("POST", self.path, body, beta=beta)
             if why:
-                ledger.record({"tag": tag, "model": body.get("model"), "status": 403,
-                               "refused": why, "cost_usd": 0.0})
+                ledger.record({"tag": tag, "model": body.get("model") if isinstance(body, dict) else None,
+                               "status": 403, "refused": why, "cost_usd": 0.0})
                 return self._reply(403, {"error": why})
-            if not ledger.allows():
-                return self._reply(429, {"error": f"dollar cap reached: {ledger.total:.4f} of "
-                                                  f"{ledger.cap_usd} USD"})
+            path = self.path                  # exactly one of the allowed paths: nothing else goes on
+            sent = wire(body)
             headers = {h: self.headers[h] for h in _FORWARD_HEADERS if self.headers.get(h)}
             headers.update({"x-api-key": key, "accept-encoding": "identity",
-                            "content-length": str(len(raw))})
-            free = urllib.parse.urlsplit(self.path).path in FREE_PATHS
-            base = {"tag": tag, "model": body.get("model"), "path": self.path,
-                    "stream": bool(body.get("stream")), "request": _asked(body)}
-            rid = None if free else ledger.reserve(base, upper_bound_usd(body, raw))
+                            "content-length": str(len(sent))})
+            free = path in FREE_PATHS
+            base = {"tag": tag, "model": body.get("model"), "path": path,
+                    "stream": bool(body.get("stream")), "request": _asked(body),
+                    "fields": sorted(body), "beta": beta,
+                    "version": self.headers.get("anthropic-version")}
+            bound = upper_bound_usd(body, sent)
+            rid = None
+            if not free:
+                try:
+                    rid = ledger.reserve(base, bound)
+                except CapRefused as e:
+                    ledger.record({**base, "status": 429, "refused": str(e), "cost_usd": 0.0})
+                    return self._reply(429, {"error": str(e)})
+            closed = False
 
             def close(row: dict, actual: float) -> None:
+                nonlocal closed
+                closed = True
                 if rid is None:
                     ledger.record({**base, **row, "cost_usd": 0.0})
                 else:
                     ledger.settle(rid, {**base, **row}, actual)
 
+            try:
+                self._forward(path, sent, headers, body, free, close)
+            finally:
+                if not closed:                # an error the proxy did not foresee: bill the bound
+                    close({"status": "error", "interrupted": True, "cost_upper_bound": True,
+                           "error": "proxy error"}, 0.0 if free else bound)
+
+        def _forward(self, path, sent, headers, body, free, close):
             conn_cls = (http.client.HTTPSConnection if target.scheme == "https"
                         else http.client.HTTPConnection)
             conn = conn_cls(target.netloc, timeout=None)
             try:
-                conn.request("POST", self.path, body=raw, headers=headers)
+                conn.request("POST", path, body=sent, headers=headers)
             except OSError as e:          # never sent: nothing billed
                 conn.close()
                 close({"status": "error", "error": f"{type(e).__name__}: {e}"}, 0.0)
@@ -295,7 +407,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 conn.close()
                 close({"status": "error", "interrupted": True, "cost_upper_bound": True,
                        "error": f"{type(e).__name__}: {e}"},
-                      0.0 if free else upper_bound_usd(body, raw))
+                      0.0 if free else upper_bound_usd(body, sent))
                 return self._reply(502, {"error": f"upstream broke off: {type(e).__name__}"})
             # If the box hangs up, keep reading the reply to the end: it is billed either way.
             # If the reply is incomplete in any way, bill the upper bound.
@@ -333,28 +445,33 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 stop = usage.pop("_stop_reason", None)
                 reply_model = usage.pop("_model", None)
                 if not usage.pop("_complete") and resp.status == 200:
-                    interrupted = True    # no message_stop, or an error event mid-stream
+                    interrupted = True    # no message_stop, an error event, or a malformed event
             else:
                 try:
                     reply = json.loads(text)
                     usage, stop = reply.get("usage", {}) or {}, reply.get("stop_reason")
                     reply_model = reply.get("model")
-                except (json.JSONDecodeError, AttributeError):
+                except (ValueError, AttributeError):
                     usage, stop = {}, None
                     if resp.status == 200:
                         interrupted = True
             model = reply_model if reply_model in PRICES else body["model"]
             row = {"model": model, "status": resp.status, "stop_reason": stop, "usage": usage}
+            unpriced = resp.status == 200 and not priceable(usage)
             if interrupted:
-                row.update(interrupted=True, cost_upper_bound=True)
+                row.update(interrupted=True)
+            if interrupted or unpriced:
+                row.update(cost_upper_bound=True)
+            if unpriced:
+                row["unpriced_usage"] = True
             if resp.status >= 400:
                 row["error"] = text[:1000]
             if not box_listening:
                 row["box_hung_up"] = True
             if free:
                 actual = 0.0
-            elif interrupted:
-                actual = upper_bound_usd(body, raw, usage, model)
+            elif interrupted or unpriced:
+                actual = upper_bound_usd(body, sent, usage, model)
             else:
                 actual = cost_usd(model, usage)
             close(row, actual)

@@ -1,19 +1,21 @@
-"""Start-up self-test inside the agent box (#91).
+"""Payload scan and start-up self-test for the agent box (#91).
 
-The program starts only if every check passes:
+``check_payload`` runs on the host, in the job, on the node-local copy of the payload before the box
+starts (``launch.recheck``): each table row carries an allowed ``subject_id`` / ``session_id``, and
+nothing else (file names, column names, index, values, text) names a held-out mouse; files of any
+other kind are refused. The job then removes the list of held-out mice from the copy.
 
-- **payload**: each table's ``subject_id`` / ``session_id`` values are within the allowed lists, and
-  no text file names a forbidden mouse; files of any other kind are refused (curated files only);
+Inside the box, before the program starts, the self-test checks:
+
 - **paths**: the host paths that must not be visible (``/allen``, the user's home, the key
   directory) are absent;
 - **network**: an outside address and a DNS lookup both fail;
 - **relay**: the proxy answers through the in-box relay;
 - **key**: no real API key is in the environment.
 
-Runs with the box image's own Python (pandas reads the tables). Writes ``selftest.json``.
+Runs with the box image's own Python. Writes ``selftest.json``.
 
-    python selftest.py --data /box/data --lists /box/data/box_lists.json \\
-        --absent /allen /home/USER --relay http://127.0.0.1:8765 --out /box/out/selftest.json
+    python selftest.py --absent /allen /home/USER --relay http://127.0.0.1:8765 --out /box/out/selftest.json
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import os
 import re
 import socket
 import sys
+import unicodedata
 import urllib.request
 from pathlib import Path
 
@@ -115,20 +118,69 @@ def check_control_files(root: Path, forbidden=()) -> list[str]:
     return problems
 
 
+def _norm(text: str) -> str:
+    """Text as a reader sees it: full-width and other compatibility digits folded to ASCII, and
+    invisible format characters (zero-width spaces, joiners) removed."""
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
+
+
+def _read_text(path: Path) -> tuple[str | None, str | None]:
+    """A text file's content as a reader sees it, or why it is refused. JSON is also read through
+    its parser, so escaped characters are scanned as the characters they stand for."""
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "is not UTF-8 text"
+    if "\x00" in text:
+        return None, "holds NUL characters"
+    if path.suffix in (".json", ".ipynb"):
+        try:
+            text += "\n" + json.dumps(json.loads(text), ensure_ascii=False)
+        except ValueError:
+            return None, "is not valid JSON"
+    return _norm(text), None
+
+
+def _numbers(series) -> set[int]:
+    """The whole numbers in a numeric column (integers, and floats with no fraction)."""
+    import numpy as np
+    arr = series.to_numpy(dtype="float64", na_value=np.nan)
+    arr = arr[np.isfinite(arr) & (np.abs(arr) < 1e15)]
+    arr = arr[arr == np.floor(arr)]
+    return set(np.unique(arr).astype(np.int64).tolist())
+
+
+def _scan_values(rel, name: str, series, pattern, numbers: set[int]) -> str | None:
+    """A problem if the values of a column (or of the index) name a held-out mouse."""
+    kind = series.dtype.kind
+    if kind in "iuf":
+        if hit := sorted(_numbers(series) & numbers):
+            return f"{rel}: {name} holds held-out mouse {hit[0]}"
+    elif kind in "OSUT":
+        for value in series.dropna().astype(str).unique():
+            if m := pattern.search(_norm(value)):
+                return f"{rel}: {name} names held-out mouse {m.group(1)}"
+    return None
+
+
 def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]:
     """Problems with the payload under ``root``; empty when it holds only allowed mice.
 
     A table must have a ``subject_id`` or ``session_id`` column, unless ``id_free`` names it, and
-    every row must carry one of them; its other text columns are scanned for held-out mouse IDs
-    too."""
+    every row must carry one of them. Everything else is scanned for held-out mouse IDs: file
+    names; a table's column names, index and other columns (whole numbers by value, text by
+    token); and text files, read as strict UTF-8 (JSON through its parser), with compatibility
+    characters folded and invisible ones removed."""
+    import pandas as pd
     allowed = {col: {str(v) for v in vals} for col, vals in allowed.items()}
     pattern = _pattern(forbidden)
+    numbers = {int(v) for v in map(str, forbidden) if v.isdigit()}
     problems = check_control_files(root, forbidden)
     for path in sorted(p for p in Path(root).rglob("*") if p.is_file()):
         rel = path.relative_to(root)
         if str(rel) in CONTROL:
             continue                    # root control files: checked above, field by field
-        if pattern and (m := pattern.search(str(rel))):
+        if pattern and (m := pattern.search(_norm(str(rel)))):
             problems.append(f"{rel}: file name names held-out mouse {m.group(1)}")
         if path.suffix in TABLES:
             table = _read_table(path)
@@ -146,15 +198,22 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
                     if extra:
                         problems.append(f"{rel}: {col} not allowed: {extra[:5]}"
                                         f"{' ...' if len(extra) > 5 else ''} ({len(extra)})")
+            if not pattern:
+                continue
             for col in table.columns:
-                if col in ID_COLUMNS or not pattern or table[col].dtype.kind not in "OSUT":
-                    continue
-                for value in table[col].dropna().astype(str).unique():
-                    if m := pattern.search(value):
-                        problems.append(f"{rel}: column {col} names held-out mouse {m.group(1)}")
-                        break
+                if m := pattern.search(_norm(str(col))):
+                    problems.append(f"{rel}: column name {col!r} names held-out mouse {m.group(1)}")
+            columns = [(f"column {c}", table[c]) for c in table.columns if c not in ID_COLUMNS]
+            if not isinstance(table.index, pd.RangeIndex):
+                columns.append(("index", table.index.to_series()))
+            for name, series in columns:
+                if why := _scan_values(rel, name, series, pattern, numbers):
+                    problems.append(why)
         elif path.suffix in TEXTS:
-            if pattern and (m := pattern.search(path.read_text(errors="replace"))):
+            text, why = _read_text(path)
+            if why:
+                problems.append(f"{rel}: {why}")
+            elif pattern and (m := pattern.search(text)):
                 problems.append(f"{rel}: names held-out mouse {m.group(1)}")
         else:
             problems.append(f"{rel}: file kind '{path.suffix}' is not allowed in the payload")
@@ -205,15 +264,17 @@ def check_relay(url: str) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--data", required=True, type=Path)
-    ap.add_argument("--lists", required=True, type=Path)
+    ap.add_argument("--data", type=Path, help="with --lists: scan this payload (the job does it on the host)")
+    ap.add_argument("--lists", type=Path)
     ap.add_argument("--absent", nargs="*", default=["/allen"])
     ap.add_argument("--relay", default="http://127.0.0.1:8765")
     ap.add_argument("--out", required=True, type=Path)
     a = ap.parse_args(argv)
-    allowed, forbidden = load_lists(a.lists)
-    checks = {
-        "payload": check_payload(a.data, allowed, forbidden, load_id_free(a.lists)),
+    checks = {}
+    if a.data and a.lists:
+        allowed, forbidden = load_lists(a.lists)
+        checks["payload"] = check_payload(a.data, allowed, forbidden, load_id_free(a.lists))
+    checks |= {
         "paths": check_absent(a.absent),
         "network": check_network(),
         "relay": check_relay(a.relay),

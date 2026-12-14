@@ -174,12 +174,10 @@ def test_cost_counts_every_token_kind():
 
 def test_ledger_stops_at_cap(tmp_path):
     ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0)
-    assert ledger.allows()
-    ledger.record({"cost_usd": 0.6})
-    assert ledger.allows()
-    ledger.record({"cost_usd": 0.6})
-    assert not ledger.allows()
-    assert proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0).total == pytest.approx(1.2)  # survives restart
+    ledger.settle(ledger.reserve({}, 0.6), {}, 0.6)
+    with pytest.raises(proxy.CapRefused, match="cap"):
+        ledger.reserve({}, 0.6)                      # spent 0.6, so 0.6 more cannot fit
+    assert proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0).total == pytest.approx(0.6)  # survives restart
 
 
 # -- end to end over the unix socket ----------------------------------------------------------
@@ -275,7 +273,7 @@ def test_upstream_failure_is_recorded(tmp_path):
 
 def test_reply_model_sets_the_price(box):
     call, upstream, ledger = box()
-    call("POST", "/v1/messages", {**_message(), "model": "claude-haiku-5-5"})
+    call("POST", "/v1/messages", {**_message(), "model": "claude-sonnet-5-5"})
     row = json.loads(ledger.path.read_text().splitlines()[-1])
     # the fake upstream answers as claude-opus-5-5: the reply's model is what is billed
     assert row["model"] == "claude-opus-5-5"
@@ -339,13 +337,14 @@ def test_interrupted_reply_is_billed_at_an_upper_bound(tmp_path):
     except (http.client.HTTPException, OSError):
         pass
     for _ in range(100):
-        if ledger.path.exists() and ledger.path.read_text().strip():
+        if ledger.path.exists() and '"settle"' in ledger.path.read_text():
             break
         threading.Event().wait(0.05)
     row = json.loads(ledger.path.read_text().splitlines()[-1])
     assert row["interrupted"] is True and row["cost_upper_bound"] is True
-    assert row["actual_usd"] == pytest.approx(proxy.cost_usd(
-        "claude-opus-5-5", {"input_tokens": 1000, "output_tokens": 100}))
+    body = _message(stream=True)
+    assert row["actual_usd"] == pytest.approx(proxy.upper_bound_usd(
+        body, proxy.wire(body), {"input_tokens": 1000, "output_tokens": 1}))
     server.shutdown()
     up.shutdown()
 
@@ -404,7 +403,7 @@ def test_a_reply_short_of_its_length_is_billed_at_the_upper_bound(tmp_path):
                            b"Content-Length: 1000\r\n\r\n" + body)
     ledger, row = _call_through(tmp_path, up)
     assert row["interrupted"] is True
-    assert row["actual_usd"] == pytest.approx(proxy.upper_bound_usd(_message(), json.dumps(_message()).encode()))
+    assert row["actual_usd"] == pytest.approx(proxy.upper_bound_usd(_message(), proxy.wire(_message())))
 
 
 def test_a_stream_without_message_stop_is_billed_at_the_upper_bound(tmp_path):
@@ -413,10 +412,11 @@ def test_a_stream_without_message_stop_is_billed_at_the_upper_bound(tmp_path):
     err = json.dumps({"type": "error", "error": {"type": "overloaded_error"}})
     up = _upstream_sending(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
                            + f"event: message_start\ndata: {start}\n\nevent: error\ndata: {err}\n\n".encode())
-    ledger, row = _call_through(tmp_path, up, body=_message(stream=True))
+    body = _message(stream=True)
+    ledger, row = _call_through(tmp_path, up, body=body)
     assert row["interrupted"] is True
-    assert row["actual_usd"] == pytest.approx(proxy.cost_usd(
-        "claude-opus-5-5", {"input_tokens": 1000, "output_tokens": 100}))
+    assert row["actual_usd"] == pytest.approx(proxy.upper_bound_usd(
+        body, proxy.wire(body), {"input_tokens": 1000, "output_tokens": 1}))
 
 
 def test_free_calls_are_never_billed_even_when_broken_off(tmp_path):
@@ -439,6 +439,148 @@ def test_images_raise_the_bound_and_documents_are_refused():
 
 
 def test_the_upper_bound_uses_the_answering_model():
-    body = {**_message(), "model": "claude-haiku-5-5"}
+    body = {**_message(), "model": "claude-sonnet-5-5"}
     raw = json.dumps(body).encode()
     assert proxy.upper_bound_usd(body, raw, {}, "claude-opus-5-5") > proxy.upper_bound_usd(body, raw)
+
+
+# -- independent review (2026-12-14) ------------------------------------------------------------
+
+def test_requests_in_flight_count_against_the_cap(tmp_path):
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=10.0)
+    first = ledger.reserve({}, 4.0)
+    ledger.reserve({}, 4.0)
+    # a third $4 bound fits only once a reply in flight settles: it waits, then is refused as busy
+    with pytest.raises(proxy.CapRefused, match="busy"):
+        ledger.reserve({}, 4.0, wait_s=0.2)
+    threading.Timer(0.2, lambda: ledger.settle(first, {}, 0.5)).start()
+    ledger.reserve({}, 4.0, wait_s=5)                # admitted once the first one settled
+    assert ledger.total <= 10.0
+    with pytest.raises(proxy.CapRefused, match="cap"):
+        ledger.reserve({}, 11.0)                     # could never fit: refused at once
+
+
+def test_parallel_requests_never_pass_the_cap(box):
+    # the reviewer's case: 20 parallel requests whose bounds pass a $1 cap must not all go upstream
+    call, upstream, ledger = box(cap_usd=1.0)
+    body = _message(max_tokens=128000)
+    threads = [threading.Thread(target=call, args=("POST", "/v1/messages", body)) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert upstream.requests == [] and ledger.total == 0.0
+    rows = [json.loads(x) for x in ledger.path.read_text().splitlines()]
+    assert len(rows) == 20 and all(r["status"] == 429 for r in rows)    # every refusal is recorded
+
+
+def _sse(*events):
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n"
+                   for e in events).encode()
+
+
+_START = {"type": "message_start", "message": {"model": "claude-opus-5-5",
+                                               "usage": {"input_tokens": 1000, "output_tokens": 1}}}
+
+
+def test_streams_split_only_on_newlines(tmp_path):
+    # U+0085 and U+2028 are line breaks to str.splitlines(), but not to an event stream
+    delta = {"type": "message_delta", "delta": {"stop_reason": "stop_sequence",
+                                                 "stop_sequence": "END\u0085 "},
+             "usage": {"output_tokens": 50000}}
+    up = _upstream_sending(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                           + _sse(_START, delta, {"type": "message_stop"}))
+    body = _message(stream=True, max_tokens=60000)
+    ledger, row = _call_through(tmp_path, up, body=body)
+    assert row["actual_usd"] == pytest.approx(proxy.cost_usd(
+        "claude-opus-5-5", {"input_tokens": 1000, "output_tokens": 50000}))
+
+
+def test_a_malformed_event_is_billed_at_the_upper_bound(tmp_path):
+    up = _upstream_sending(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                           + _sse(_START) + b"data: 5\n\n" + _sse({"type": "message_stop"}))
+    body = _message(stream=True)
+    ledger, row = _call_through(tmp_path, up, body=body)
+    assert row["kind"] == "settle" and row["cost_upper_bound"] is True
+    assert not ledger._open                          # no reservation is left behind
+
+
+@pytest.mark.parametrize("usage", [{"input_tokens": 10},                            # no output count
+                                   {"input_tokens": 10, "output_tokens": "5"},       # not a count
+                                   {"input_tokens": 10, "output_tokens": 5,
+                                    "iterations": [{"input_tokens": 90000}]}])       # unknown field
+def test_usage_the_proxy_cannot_price_is_billed_at_the_upper_bound(tmp_path, usage):
+    out = json.dumps({"type": "message", "model": "claude-opus-5-5", "usage": usage}).encode()
+    up = _upstream_sending(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                           + f"Content-Length: {len(out)}\r\n\r\n".encode() + out)
+    ledger, row = _call_through(tmp_path, up)
+    assert row["cost_upper_bound"] is True
+
+
+def test_us_only_inference_costs_a_tenth_more():
+    usage = {"input_tokens": 1_000_000, "output_tokens": 0}
+    assert proxy.cost_usd("claude-opus-5-5", {**usage, "inference_geo": "us"}) == pytest.approx(
+        1.1 * proxy.cost_usd("claude-opus-5-5", usage))
+
+
+@pytest.mark.parametrize("extra", [{"context_management": {"edits": []}}, {"inference_geo": "us"},
+                                   {"thread": {"id": "t1"}}, {"service_tier": "auto"},
+                                   {"speed": "standard"}, {"output_config": {"task_budget": 5}},
+                                   {"metadata": {"user_id": "x", "other": 1}}])
+def test_only_known_request_fields_pass(extra):
+    assert proxy.refusal("POST", "/v1/messages", _message(**extra))
+
+
+def test_known_request_fields_pass():
+    ok = _message(system=[{"type": "text", "text": "s"}], stop_sequences=["x"], stream=True,
+                  metadata={"user_id": "u"}, thinking={"type": "adaptive"}, tool_choice={"type": "auto"},
+                  output_config={"effort": "medium", "format": {"type": "json_schema", "schema": {}}})
+    assert proxy.refusal("POST", "/v1/messages", ok) is None
+
+
+def test_only_known_beta_headers_pass():
+    assert proxy.refusal("POST", "/v1/messages", _message(), beta="structured-outputs-2025-11-13") is None
+    assert proxy.refusal("POST", "/v1/messages", _message(),
+                         beta="structured-outputs-2025-11-13, compact-2026-01-12")
+
+
+@pytest.mark.parametrize("block", [{"type": "search_result", "source": "x", "title": "t", "content": []},
+                                   {"type": "container_upload", "file_id": "f"},
+                                   {"type": "tool_result", "tool_use_id": "t",
+                                    "content": [{"type": "search_result", "source": "x"}]},
+                                   {"type": "image", "source": {"type": "url", "url": "u"}}])
+def test_only_known_content_blocks_pass(block):
+    assert proxy.refusal("POST", "/v1/messages", _message(messages=[{"role": "user", "content": [block]}]))
+
+
+def test_tool_input_is_not_read_as_content():
+    use = {"type": "tool_use", "id": "t1", "name": "run", "input": {"type": "document", "x": 1}}
+    res = {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok"}]}
+    msgs = [{"role": "user", "content": "go"}, {"role": "assistant", "content": [use]},
+            {"role": "user", "content": [res]}]
+    assert proxy.refusal("POST", "/v1/messages", _message(messages=msgs)) is None
+
+
+@pytest.mark.parametrize("target", ["http://evil.example/v1/messages", "/v1/messages?x=1",
+                                    "/v1/messages#f", "/v1//messages", "/V1/messages"])
+def test_the_request_target_must_be_exact(box, target):
+    call, upstream, ledger = box()
+    status, _ = call("POST", target, _message())
+    assert status == 403 and upstream.requests == []
+
+
+def test_duplicate_keys_and_nan_are_refused(box):
+    call, upstream, ledger = box()
+    for raw in (b'{"model": "claude-opus-5-5", "max_tokens": 10, "messages": [], '
+                b'"tools": [{"type": "web_search_20260209", "name": "w"}], "tools": []}',
+                b'{"model": "claude-opus-5-5", "max_tokens": 10, "messages": [], "temperature": NaN}'):
+        conn = _UnixConnection(str(ledger.path.parent / "api.sock"))
+        conn.request("POST", "/v1/messages", body=raw, headers={"content-type": "application/json"})
+        assert conn.getresponse().status in (400, 403)
+    assert upstream.requests == []
+
+
+def test_upstream_gets_the_body_that_was_checked(box):
+    call, upstream, ledger = box()
+    call("POST", "/v1/messages", _message())
+    assert upstream.requests[0]["body"] == _message()

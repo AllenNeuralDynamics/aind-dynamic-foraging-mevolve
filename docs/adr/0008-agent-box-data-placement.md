@@ -10,13 +10,18 @@ An agent that writes and runs its own code can read anything its user can read. 
 cannot hold a boundary against that. So the boundary is **where the data is placed**: the agent runs
 in an Apptainer box whose only data are the files it may see.
 
+Trust: the program in the box is **untrusted** (it runs code an LLM wrote), so the proxy and the box
+must hold against anything it sends. The payload's producer is **trusted but fallible**, so the
+payload is checked independently of it.
+
 | Layer | What it does |
 |---|---|
-| Box | `apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none`. No /allen, no home, no network. Bound in: the payload (read-only), the box code (read-only), the output directory and the proxy socket. |
-| Proxy (host) | The only way out. A unix socket holding the API key outside the box. Allows only `POST /v1/messages`; refuses typed and server tools, MCP, containers, and url or file sources. Prices every reply and stops at one dollar cap. |
+| Box | `apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none`. No /allen, no home, no network. Bound in: the checked payload copy (read-only, without the list of held-out mice), the box code (read-only), a fresh output directory and the proxy socket. |
+| Proxy (host) | The only way out. A unix socket holding the API key outside the box. Forwards only `POST /v1/messages` (and the free count_tokens) to that exact path, with the body it checked. Lets through only known request fields, beta headers, content blocks (base64 images) and custom tools; anything new to the API is refused until it is priced. Reserves each request's upper bound before it goes upstream and admits it only if spend plus open reservations stays within the dollar cap; a request that would fit once replies in flight settle waits for them. A reply it cannot price is billed at the bound. |
 | Relay (box) | `127.0.0.1:8765` → the socket. Programs use `ANTHROPIC_BASE_URL`. |
-| Self-test (box) | Before the program starts, checks that: every table row carries an allowed ID; no text or file name names a held-out mouse; the control files hold only IDs, file names and digests; outside paths are absent; the network fails; the relay answers; no real key is present. |
-| Launcher (host) | Checks the payload against its manifest. Checks the allowed and forbidden lists against the tier file itself (sha256-pinned), independent of the producer. Refuses a payload with symlinks and a run whose `out/` is not empty. Keeps the ledger and logs in `host/`, which is not bound, so the box cannot reset its own cap. |
+| Payload scan (host, in the job) | On the node-local copy, before the box starts: every table row carries an allowed ID; no file name, column name, index, value or text names a held-out mouse; the control files hold only IDs, file names and digests. Then the list of held-out mice is removed from the copy. |
+| Self-test (box) | Before the program starts: outside paths are absent; the network fails; the relay answers; no real key is present. |
+| Launcher (host) | Checks the payload against its manifest. Checks the allowed and forbidden lists against the tier file itself (sha256-pinned) and the data freeze, independent of the producer and of the run config's own tier names. Refuses a payload with symlinks and a run whose `out/` is not empty. Keeps the ledger and logs in `host/`, which is not bound, so the box cannot reset its own cap. |
 
 Each study owns its payload and its program (MEvolve ADR 0002). The box is the same for all.
 

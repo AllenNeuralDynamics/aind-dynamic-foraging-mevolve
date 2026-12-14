@@ -114,6 +114,9 @@ def check_partition(spec: dict, freeze: dict) -> dict[str, str]:
     if listed != _sha256(fdir / "sessions.parquet"):
         raise ValueError("the freeze's sessions.parquet differs from the digest in its manifest")
     sessions = pd.read_parquet(fdir / "sessions.parquet", columns=["subject_id", "session_id", "pool"])
+    if set(sessions.pool) != set(freeze["pools"]):
+        raise ValueError(f"the run config splits freeze pools {sorted(freeze['pools'])}, but the freeze "
+                         f"has pools {sorted(set(sessions.pool))}")
     for pool, tier_names in freeze["pools"].items():
         mice = {str(s) for s in sessions.loc[sessions.pool == pool, "subject_id"]}
         tiers = [_ids(spec[t]) for t in tier_names]
@@ -123,20 +126,37 @@ def check_partition(spec: dict, freeze: dict) -> dict[str, str]:
     return dict(zip(sessions.session_id.astype(str), sessions.subject_id.astype(str)))
 
 
+def _id_tiers(spec: dict) -> dict[str, set[str]]:
+    """The tier file's tiers: every key that holds a list of IDs, or named cohorts of such lists.
+    Other keys (``_meta``, ``sizes``, ``snapshot``, the freeze digest) are not tiers."""
+    def id_list(v) -> bool:
+        return isinstance(v, list) and all(isinstance(x, (str, int)) and not isinstance(x, bool) for x in v)
+    return {k: _ids(v) for k, v in spec.items()
+            if id_list(v) or (isinstance(v, dict) and v and all(map(id_list, v.values())))}
+
+
 def check_tiers(payload: Path, tiers: dict) -> None:
     """Refuse a payload whose allowed mice are not exactly the allowed tier of the tier file, or
-    whose forbidden list misses a mouse of the other tiers. Independent of the payload's producer.
-    With ``tiers["freeze"]``, also check that the tiers split the data freeze's pools exactly."""
+    whose forbidden list is not exactly the mice of every other tier. Independent of the payload's
+    producer, and of the run config's own list of forbidden tiers. With ``tiers["freeze"]``, also
+    check that the tiers split every pool of the data freeze exactly, and that the forbidden list
+    holds every freeze mouse that is not allowed."""
     path = Path(tiers["file"])
     if _sha256(path) != tiers["sha256"]:
         raise ValueError(f"tier file differs from the run config's sha256: {path}")
     spec = json.loads(path.read_text())
+    all_tiers = _id_tiers(spec)
+    if tiers["allowed"] not in all_tiers:
+        raise ValueError(f"the tier file has no tier '{tiers['allowed']}'")
+    others = sorted(set(all_tiers) - {tiers["allowed"]})
+    if "forbidden" in tiers and sorted(tiers["forbidden"]) != others:
+        raise ValueError(f"tiers.forbidden must name every other tier of the tier file: {others}")
     owner = check_partition(spec, tiers["freeze"]) if "freeze" in tiers else None
     lists = json.loads((Path(payload) / "box_lists.json").read_text())
     allowed = {str(s) for s in lists["allowed"]["subject_id"]}
     if both := allowed & {str(s) for s in lists["forbidden_subject_ids"]}:
         raise ValueError(f"{len(both)} mice are both allowed and forbidden in box_lists.json")
-    if both := _ids(spec[tiers["allowed"]]) & set().union(*(_ids(spec[t]) for t in tiers["forbidden"])):
+    if both := all_tiers[tiers["allowed"]] & set().union(*(all_tiers[t] for t in others)):
         raise ValueError(f"{len(both)} mice are in both the allowed tier and a forbidden tier")
     if allowed != _ids(spec[tiers["allowed"]]):
         raise ValueError(f"payload's allowed mice are not the '{tiers['allowed']}' tier")
@@ -146,12 +166,13 @@ def check_tiers(payload: Path, tiers: dict) -> None:
         if foreign := [s for s in map(str, sessions) if owner.get(s) not in allowed]:
             raise ValueError(f"{len(foreign)} allowed session IDs are not sessions of allowed mice, "
                              f"e.g. {foreign[:3]}")
-    missing = set().union(*(_ids(spec[t]) for t in tiers["forbidden"])) - \
-        {str(s) for s in lists["forbidden_subject_ids"]}
-    if missing:
-        raise ValueError(f"forbidden list misses {len(missing)} mice of tiers {tiers['forbidden']}")
-    if extra := {str(s) for s in lists["forbidden_subject_ids"]} - \
-            set().union(*(_ids(spec[t]) for t in tiers["forbidden"])):
+    expected = set().union(*(all_tiers[t] for t in others))
+    if owner is not None:
+        expected |= set(owner.values()) - allowed       # every freeze mouse that is not allowed
+    listed = {str(s) for s in lists["forbidden_subject_ids"]}
+    if missing := expected - listed:
+        raise ValueError(f"forbidden list misses {len(missing)} mice of tiers {others}")
+    if extra := listed - expected:
         raise ValueError(f"forbidden list holds {len(extra)} IDs not in the forbidden tiers")
 
 
@@ -184,6 +205,15 @@ def recheck(rec: dict, payload: Path) -> None:
     verify_payload(payload)
     if "tiers" in rec["config"]:
         check_tiers(payload, rec["config"]["tiers"])
+    lists = Path(payload) / "box_lists.json"
+    allowed, forbidden = selftest.load_lists(lists)
+    if problems := selftest.check_payload(payload, allowed, forbidden, selftest.load_id_free(lists)):
+        raise ValueError(f"payload scan: {problems[:5]}{' ...' if len(problems) > 5 else ''}")
+
+
+def seal(payload: Path) -> None:
+    """Take the forbidden list out of the checked copy, so the box never holds held-out IDs."""
+    (Path(payload) / "box_lists.json").unlink()
 
 
 def sbatch_script(cfg: dict) -> str:
@@ -218,7 +248,7 @@ chmod -R u+rwX,go-rwx "$STAGE/payload"
 {q(py)} {q(str(CODE / 'proxy.py'))} --socket "$SOCK/api.sock" --key-file {q(str(cfg['key_file']))} \\
   --ledger {q(str(host / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} > {q(str(host / 'proxy.log'))} 2>&1 &
 PROXY=$!
-trap 'kill $PROXY 2>/dev/null; wait $PROXY 2>/dev/null; rm -rf "$SOCK" "$STAGE"' EXIT
+trap 'kill $PROXY 2>/dev/null || true; wait $PROXY 2>/dev/null || true; rm -rf "$SOCK" "$STAGE"' EXIT
 mkdir "$STAGE/tmp"
 for _ in $(seq 50); do [ -S "$SOCK/api.sock" ] && break; sleep 0.2; done
 apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none \\
@@ -242,7 +272,8 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     if a.recheck:
         recheck(json.loads(a.recheck.read_text()), a.payload)
-        print(f"[launch] payload copy re-checked: {a.payload}", flush=True)
+        seal(a.payload)
+        print(f"[launch] payload copy re-checked and scanned: {a.payload}", flush=True)
         return 0
     cfg = json.loads(a.config.read_text())
     check_config(cfg)

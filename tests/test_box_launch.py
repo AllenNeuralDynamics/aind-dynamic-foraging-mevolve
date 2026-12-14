@@ -262,7 +262,8 @@ def test_allowed_sessions_must_belong_to_allowed_mice(tmp_path):
 
 def test_the_job_waits_for_the_proxy_before_cleaning_up(tmp_path):
     script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
-    assert "kill $PROXY 2>/dev/null; wait $PROXY" in script
+    # a proxy that already died must not stop the clean-up (set -e inside the EXIT trap)
+    assert "kill $PROXY 2>/dev/null || true; wait $PROXY 2>/dev/null || true" in script
 
 
 # -- Copilot round 5 ----------------------------------------------------------------------------
@@ -346,3 +347,71 @@ def test_launcher_runs_as_a_script(tmp_path):
     res = subprocess.run([sys.executable, "-I", str(Path(launch.__file__)), "--help"],
                          capture_output=True, text=True, cwd=tmp_path)
     assert res.returncode == 0, res.stderr
+
+
+
+# -- independent review (2026-12-14) ------------------------------------------------------------
+
+def _repack(d):
+    """Rewrite the manifest after a test changes the payload."""
+    files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in d.iterdir()
+             if p.name != "manifest.json"}
+    (d / "manifest.json").write_text(json.dumps({"files": files}))
+
+
+def test_the_job_scans_the_payload_on_the_host(tmp_path):
+    d = _payload(tmp_path)
+    (d / "notes.md").write_text("Mouse 999 was odd.")
+    _repack(d)
+    rec = launch.record({**_config(tmp_path, d), "untiered": True})
+    with pytest.raises(ValueError, match="999"):
+        launch.recheck(rec, d)
+
+
+def test_the_box_never_holds_the_forbidden_list(tmp_path):
+    d = _payload(tmp_path)
+    cfg = {**_config(tmp_path, d), "untiered": True}
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0
+    host = tmp_path / "run" / "host"
+    assert launch.main(["--recheck", str(host / "launch.json"), "--payload", str(d)]) == 0
+    assert not (d / "box_lists.json").exists()            # the staged copy loses the list
+    inbox = (Path(launch.CODE) / "inbox.sh").read_text()
+    assert "box_lists" not in inbox and "--lists" not in inbox
+
+
+def test_forbidden_tiers_come_from_the_tier_file(tmp_path):
+    d = _payload(tmp_path)
+    t = _tiers(tmp_path)
+    (d / "box_lists.json").write_text(json.dumps({"allowed": {"subject_id": ["111"]},
+                                                  "forbidden_subject_ids": []}))
+    with pytest.raises(ValueError, match="every other tier"):
+        launch.check_tiers(d, {**t, "forbidden": []})     # a config cannot turn the scan off
+    with pytest.raises(ValueError, match="misses"):
+        launch.check_tiers(d, {k: v for k, v in t.items() if k != "forbidden"})
+
+
+def test_non_tier_keys_of_the_tier_file_are_not_tiers(tmp_path):
+    d = _payload(tmp_path)
+    _good_lists(d)
+    t = _tiers(tmp_path)
+    spec = json.loads(Path(t["file"]).read_text())
+    spec.update({"_meta": {"code": [{"path": "x", "sha256": "0" * 64}], "kind": "freeze"},
+                 "sizes": {"confirmation": 1, "test": 1}, "snapshot": "20260603"})
+    Path(t["file"]).write_text(json.dumps(spec))
+    t["sha256"] = hashlib.sha256(Path(t["file"]).read_bytes()).hexdigest()
+    launch.check_tiers(d, t)
+
+
+def test_every_freeze_pool_must_be_split(tmp_path):
+    import pandas as pd
+    d = _payload(tmp_path)
+    _good_lists(d)
+    freeze = _freeze(tmp_path)
+    rows = pd.read_parquet(freeze / "sessions.parquet").to_dict("records")
+    rows.append({"subject_id": "997", "session_id": "997_a", "pool": "extra"})
+    pd.DataFrame(rows).to_parquet(freeze / "sessions.parquet")
+    digest = hashlib.sha256((freeze / "sessions.parquet").read_bytes()).hexdigest()
+    (freeze / "manifest.json").write_text(json.dumps({"files": {"sessions.parquet": digest}}))
+    with pytest.raises(ValueError, match="pool"):
+        launch.check_tiers(d, _tiers_with_freeze(tmp_path, freeze))

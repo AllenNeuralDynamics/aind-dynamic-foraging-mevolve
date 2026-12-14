@@ -11,7 +11,8 @@ for _ in $(seq 50); do
   sleep 0.2
 done
 # shellcheck disable=SC2086
-python /box/code/selftest.py --data /box/data --lists /box/data/box_lists.json \
-  --absent $BOX_ABSENT --out /box/out/selftest.json
+# The payload was scanned on the host before the box started; the box never holds the list of
+# held-out mice, so this checks only paths, network, relay and key.
+python /box/code/selftest.py --absent $BOX_ABSENT --out /box/out/selftest.json
 cd /box/out/work
 exec "$@"

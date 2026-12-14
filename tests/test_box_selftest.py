@@ -176,3 +176,35 @@ def test_control_files_carry_only_their_fields(tmp_path, lists, manifest):
 def test_file_name_naming_a_forbidden_mouse_fails(tmp_path):
     d = _payload(tmp_path, {"999_notes.md": "nothing here"})
     assert selftest.check_payload(d, ALLOWED, FORBIDDEN)
+
+
+# -- independent review (2026-12-14) ------------------------------------------------------------
+
+@pytest.mark.parametrize("table", [
+    pd.DataFrame({"subject_id": ["111"], "999": [1.0]}),                         # a column name
+    pd.DataFrame({"subject_id": ["111"], "nearest_mouse": [999]}),               # an integer
+    pd.DataFrame({"subject_id": ["111"], "nearest_mouse": [999.0]}),             # a whole float
+    pd.DataFrame({"subject_id": ["111"], "x": [1.0]}, index=pd.Index(["999"], name="pair")),  # index
+])
+def test_held_out_ids_anywhere_in_a_table_fail(tmp_path, table):
+    table.to_parquet(tmp_path / "t.parquet")
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+def test_numbers_that_only_contain_the_digits_pass(tmp_path):
+    d = _payload(tmp_path, {"t.parquet": pd.DataFrame({"subject_id": ["111"] * 3,
+                                                       "x": [0.999, 999.5, 19990.0], "n": [9990, 1, 2]})})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []
+
+
+@pytest.mark.parametrize("name,data", [
+    ("notes.json", b'{"m": "\\u0039\\u0039\\u0039"}'),       # JSON escapes
+    ("notes.md", "Mouse 999".encode("utf-16")),               # not UTF-8
+    ("notes.md", b"9\x009\x009"),                             # NUL characters
+    ("notes.md", "Mouse ９９９".encode()),        # full-width digits
+    ("notes.md", "Mouse 99​9".encode()),                 # a zero-width space
+    ("notes.json", b'{"m": 999'),                             # broken JSON
+])
+def test_text_is_read_as_a_reader_would(tmp_path, name, data):
+    (tmp_path / name).write_bytes(data)
+    assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
