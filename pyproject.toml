@@ -21,6 +21,10 @@ search = ["shinka-evolve[wandb] @ git+https://github.com/SakanaAI/ShinkaEvolve@8
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# the box job runs inbox.sh from the installed package (launch.CODE)
+[tool.setuptools.package-data]
+"mevolve.box" = ["inbox.sh"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["data: needs a freeze on /allen (set MEVOLVE_FREEZE) and a studies checkout (MEVOLVE_STUDIES)"]
