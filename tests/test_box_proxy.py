@@ -712,3 +712,13 @@ def test_a_refusal_records_the_request_shape_not_its_content(box):
     assert row["fields"] == sorted(body) and row["beta"] == ["claude-code-20250219", "x-1"]
     assert row["blocks"] == ["search_result", "text", "tool_result"]
     assert "secret" not in ledger.path.read_text()
+
+
+def test_the_sdk_beta_query_is_the_one_query_allowed(box):
+    # the Anthropic SDK's beta client (Claude Code) posts to /v1/messages?beta=true
+    assert proxy.refusal("POST", "/v1/messages?beta=true", _message()) is None
+    assert proxy.refusal("POST", "/v1/messages/count_tokens?beta=true", _message()) is None
+    assert proxy.refusal("POST", "/v1/messages?beta=true&x=1", _message())
+    call, upstream, ledger = box()
+    assert call("POST", "/v1/messages?beta=true", _message())[0] == 200
+    assert upstream.requests[0]["path"] == "/v1/messages?beta=true"

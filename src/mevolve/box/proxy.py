@@ -55,6 +55,7 @@ PRICES = {
 GEO_FACTOR = {"global": 1.0, "us": 1.1}        # US-only inference costs 1.1x
 PATH = "/v1/messages"
 FREE_PATHS = ("/v1/messages/count_tokens",)   # allowed and never billed
+BETA_QUERY = "?beta=true"                     # the SDK's beta client adds it; the one query allowed
 IMAGE_TOKEN_BOUND = 10_000                    # an image costs tokens by its size, not its bytes
 MAX_REQUEST_BYTES = 32 * 1024 * 1024         # the Messages API's own request size limit
 
@@ -153,7 +154,7 @@ def shape(body, beta: str | None) -> dict:
 
 def refusal(method: str, path: str, body, beta: str | None = None) -> str | None:
     """Return why the request is refused, or None when it may go upstream."""
-    if method != "POST" or path not in (PATH,) + FREE_PATHS:
+    if method != "POST" or path.removesuffix(BETA_QUERY) not in (PATH,) + FREE_PATHS:
         return f"only POST {PATH} (and count_tokens) is allowed, not {method} {path}"
     if not isinstance(body, dict):
         return "the body must be a JSON object"
@@ -163,8 +164,8 @@ def refusal(method: str, path: str, body, beta: str | None = None) -> str | None
         if key in body and (not isinstance(body[key], kind)
                             or (isinstance(body[key], bool) and kind is not bool)):
             return f"'{key}' has the wrong type"
-    if (path == PATH or "max_tokens" in body) and not (isinstance(body.get("max_tokens"), int)
-                                                        and body["max_tokens"] >= 1):
+    needs_max = path.removesuffix(BETA_QUERY) == PATH or "max_tokens" in body
+    if needs_max and not (isinstance(body.get("max_tokens"), int) and body["max_tokens"] >= 1):
         return "'max_tokens' must be a whole number of at least 1"     # count_tokens takes none
     if not all(isinstance(x, str) for x in body.get("stop_sequences", [])):
         return "'stop_sequences' must be text"
@@ -427,7 +428,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             headers = {h: self.headers[h] for h in _FORWARD_HEADERS if self.headers.get(h)}
             headers.update({"x-api-key": key, "accept-encoding": "identity",
                             "content-length": str(len(sent))})
-            free = path in FREE_PATHS
+            free = path.removesuffix(BETA_QUERY) in FREE_PATHS
             base = {"tag": tag, "model": body.get("model"), "path": path,
                     "stream": bool(body.get("stream")), "request": asked,
                     "fields": sorted(body), "beta": beta,
