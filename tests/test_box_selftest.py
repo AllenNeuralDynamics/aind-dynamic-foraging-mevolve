@@ -208,3 +208,12 @@ def test_numbers_that_only_contain_the_digits_pass(tmp_path):
 def test_text_is_read_as_a_reader_would(tmp_path, name, data):
     (tmp_path / name).write_bytes(data)
     assert selftest.check_payload(tmp_path, ALLOWED, FORBIDDEN)
+
+
+# -- Copilot round 8 ----------------------------------------------------------------------------
+
+def test_digests_are_not_scanned_for_ids(tmp_path):
+    # a SHA-256 can hold a held-out ID by chance; it is checked as a digest, not scanned
+    digest = "ab999cd" + "e" * 57
+    d = _control(tmp_path, manifest={"files": {"mice.parquet": digest}, "tier": "discovery"})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []

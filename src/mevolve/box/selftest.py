@@ -112,7 +112,11 @@ def check_control_files(root: Path, forbidden=()) -> list[str]:
             problems.append(f"{name}: control file holds a value that is not an ID, a payload file "
                             "name or a digest")
             continue
-        rest = json.dumps({k: v for k, v in spec.items() if k != "forbidden_subject_ids"})
+        # scan everything but the forbidden list itself and the digests (checked above as 64-hex)
+        rest = {k: v for k, v in spec.items() if k != "forbidden_subject_ids"}
+        if "files" in rest:
+            rest["files"] = sorted(rest["files"])
+        rest = json.dumps(rest)
         if pattern and (m := pattern.search(rest)):
             problems.append(f"{name}: control file names held-out mouse {m.group(1)}")
     return problems

@@ -28,6 +28,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 try:
@@ -176,6 +177,19 @@ def check_tiers(payload: Path, tiers: dict) -> None:
         raise ValueError(f"forbidden list holds {len(extra)} IDs not in the forbidden tiers")
 
 
+def claim(run_dir) -> None:
+    """Claim ``run_dir`` for one launch, atomically: two launches on one run_dir would share a
+    ledger file but count spend apart, and so pass the cap together."""
+    host = Path(run_dir) / "host"
+    host.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(host / "claim.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise ValueError(f"{run_dir} was already used by an earlier launch: use a new run_dir") from None
+    with os.fdopen(fd, "w") as f:
+        json.dump({"claimed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "pid": os.getpid()}, f)
+
+
 def check_fresh_out(run_dir) -> None:
     """Refuse a run whose ``out/`` already holds files: it is bound read-write into the box, and an
     earlier run's tables or scores (perhaps on another tier) would bypass the payload checks."""
@@ -282,6 +296,8 @@ def main(argv: list[str] | None = None) -> int:
     manifest = verify_payload(Path(cfg["payload"]))
     if "tiers" in cfg:
         check_tiers(Path(cfg["payload"]), cfg["tiers"])
+    if not a.dry_run:
+        claim(cfg["run_dir"])
     host = Path(cfg["run_dir"]) / "host"
     for d in (host, Path(cfg["run_dir"]) / "out"):
         d.mkdir(parents=True, exist_ok=True)

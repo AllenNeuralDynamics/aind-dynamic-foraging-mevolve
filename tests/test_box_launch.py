@@ -415,3 +415,22 @@ def test_every_freeze_pool_must_be_split(tmp_path):
     (freeze / "manifest.json").write_text(json.dumps({"files": {"sessions.parquet": digest}}))
     with pytest.raises(ValueError, match="pool"):
         launch.check_tiers(d, _tiers_with_freeze(tmp_path, freeze))
+
+
+# -- Copilot round 8 ----------------------------------------------------------------------------
+
+def test_a_run_dir_is_claimed_once(tmp_path, monkeypatch):
+    # two launches on one run_dir would share a ledger file but count spend apart
+    real = launch.subprocess.run
+
+    def fake(args, **kw):
+        if args[0] == "sbatch":
+            return real(["echo", "123"], **kw)
+        return real(args, **kw)
+    monkeypatch.setattr(launch.subprocess, "run", fake)
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True}
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    assert launch.main([str(tmp_path / "run.json"), "--dry-run"]) == 0    # a dry run claims nothing
+    assert launch.main([str(tmp_path / "run.json")]) == 0
+    with pytest.raises(ValueError, match="already"):
+        launch.main([str(tmp_path / "run.json")])
