@@ -675,3 +675,24 @@ def test_a_send_that_fails_after_connecting_bills_the_bound(box, monkeypatch):
     row = json.loads(ledger.path.read_text().splitlines()[-1])
     assert status == 502 and row["cost_upper_bound"] is True
     assert row["actual_usd"] == pytest.approx(proxy.upper_bound_usd(_message(), proxy.wire(_message())))
+
+
+# -- Copilot round 15 (summary) -----------------------------------------------------------------
+
+@pytest.mark.parametrize("extra", [{"max_tokens": "abc"}, {"max_tokens": -1}, {"max_tokens": True},
+                                   {"model": ["claude-opus-5-5"]},
+                                   {"messages": [{"role": "user", "content": [{"type": {"a": 1}}]}]},
+                                   {"output_config": {"format": "json"}},
+                                   {"thinking": "adaptive"}, {"stream": "yes"}])
+def test_malformed_fields_get_an_answer_and_a_record(box, extra):
+    call, upstream, ledger = box()
+    status, _ = call("POST", "/v1/messages", _message(**extra))
+    assert status in (400, 403) and upstream.requests == []
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert row["status"] == status and row["cost_usd"] == 0.0
+
+
+def test_count_tokens_needs_no_max_tokens():
+    body = {k: v for k, v in _message().items() if k != "max_tokens"}
+    assert proxy.refusal("POST", "/v1/messages/count_tokens", body) is None
+    assert proxy.refusal("POST", "/v1/messages", body)

@@ -65,6 +65,10 @@ _KEYS = {"model", "messages", "system", "max_tokens", "metadata", "stop_sequence
          "temperature", "top_p", "top_k", "tools", "tool_choice", "thinking", "output_config",
          "output_format"}
 _SUBKEYS = {"output_config": {"effort", "format"}, "metadata": {"user_id"}}
+_NUMBER = (int, float)
+_TYPES = {"model": str, "max_tokens": int, "stream": bool, "thinking": dict, "tool_choice": dict,
+          "output_format": dict, "temperature": _NUMBER, "top_p": _NUMBER, "top_k": int,
+          "stop_sequences": list}                 # the JSON type each field must have
 _BLOCKS = {"text", "image", "tool_use", "tool_result", "thinking", "redacted_thinking"}
 _RESULT_BLOCKS = {"text", "image"}
 _TOOL_TYPES = (None, "custom")                # no Anthropic-defined or server-side tools
@@ -115,7 +119,7 @@ def _content_refusal(content, allowed=_BLOCKS) -> str | None:
         return "message content must be text or a list of blocks"
     for block in content:
         kind = block.get("type") if isinstance(block, dict) else None
-        if kind not in allowed:
+        if not isinstance(kind, str) or kind not in allowed:
             return f"content block type {kind!r} is not allowed in the box"
         if kind == "image" and not (isinstance(block.get("source"), dict)
                                     and block["source"].get("type") == "base64"):
@@ -133,6 +137,19 @@ def refusal(method: str, path: str, body, beta: str | None = None) -> str | None
         return "the body must be a JSON object"
     if extra := sorted(set(body) - _KEYS):
         return f"request fields {extra} are not allowed in the box"
+    for key, kind in _TYPES.items():
+        if key in body and (not isinstance(body[key], kind)
+                            or (isinstance(body[key], bool) and kind is not bool)):
+            return f"'{key}' has the wrong type"
+    if (path == PATH or "max_tokens" in body) and not (isinstance(body.get("max_tokens"), int)
+                                                        and body["max_tokens"] >= 1):
+        return "'max_tokens' must be a whole number of at least 1"     # count_tokens takes none
+    if not all(isinstance(x, str) for x in body.get("stop_sequences", [])):
+        return "'stop_sequences' must be text"
+    oc = body.get("output_config", {})
+    if isinstance(oc, dict) and not (isinstance(oc.get("format", {}), dict)
+                                     and isinstance(oc.get("effort", ""), str)):
+        return "'output_config' has a field of the wrong type"
     for key, sub in _SUBKEYS.items():
         if key in body and not (isinstance(body[key], dict) and set(body[key]) <= sub):
             return f"'{key}' may hold only {sorted(sub)} in the box"
@@ -149,6 +166,8 @@ def refusal(method: str, path: str, body, beta: str | None = None) -> str | None
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
         return "messages must be a list of messages"
     for m in messages:
+        if not isinstance(m.get("role"), str):
+            return "each message needs a role"
         if why := _content_refusal(m.get("content", "")):
             return why
     if "system" in body and (why := _content_refusal(body["system"], {"text"})):
@@ -370,22 +389,27 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                 ledger.record({"tag": tag, "status": 400, "refused": f"body: {e}", "cost_usd": 0.0})
                 return self._reply(400, {"error": f"body is not plain JSON: {e}"})
             beta = self.headers.get("anthropic-beta")
-            why = refusal("POST", self.path, body, beta=beta)
+            try:
+                why = refusal("POST", self.path, body, beta=beta)
+                if not why:
+                    sent, bound, asked = wire(body), upper_bound_usd(body, wire(body)), _asked(body)
+            except Exception as e:            # a body the checks did not foresee: refuse, on record
+                ledger.record({"tag": tag, "status": 400, "refused": f"{type(e).__name__}: {e}",
+                               "cost_usd": 0.0})
+                return self._reply(400, {"error": f"malformed request: {type(e).__name__}"})
             if why:
                 ledger.record({"tag": tag, "model": body.get("model") if isinstance(body, dict) else None,
                                "status": 403, "refused": why, "cost_usd": 0.0})
                 return self._reply(403, {"error": why})
             path = self.path                  # exactly one of the allowed paths: nothing else goes on
-            sent = wire(body)
             headers = {h: self.headers[h] for h in _FORWARD_HEADERS if self.headers.get(h)}
             headers.update({"x-api-key": key, "accept-encoding": "identity",
                             "content-length": str(len(sent))})
             free = path in FREE_PATHS
             base = {"tag": tag, "model": body.get("model"), "path": path,
-                    "stream": bool(body.get("stream")), "request": _asked(body),
+                    "stream": bool(body.get("stream")), "request": asked,
                     "fields": sorted(body), "beta": beta,
                     "version": self.headers.get("anthropic-version")}
-            bound = upper_bound_usd(body, sent)
             rid = None
             if not free:
                 try:
