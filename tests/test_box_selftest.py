@@ -124,3 +124,18 @@ def test_nested_control_files_are_scanned(tmp_path):
 def test_id_column_without_an_allowed_list_fails(tmp_path):
     d = _payload(tmp_path, {"s.csv": pd.DataFrame({"subject_id": ["111"], "session_id": ["999_x"]})})
     assert selftest.check_payload(d, {"subject_id": ["111", "112"]}, FORBIDDEN)
+
+
+# -- Copilot round 6 ----------------------------------------------------------------------------
+
+def test_rows_without_any_id_are_refused(tmp_path):
+    # the column exists, but this row's measurement cannot be checked against the allowed mice
+    d = _payload(tmp_path, {"s.csv": "subject_id,score\n111,0.5\n,0.9\n"})
+    problems = selftest.check_payload(d, ALLOWED, FORBIDDEN)
+    assert problems and "no subject_id or session_id" in problems[0]
+
+
+def test_a_row_with_one_of_the_two_ids_passes(tmp_path):
+    d = _payload(tmp_path, {"s.parquet": pd.DataFrame({"subject_id": ["111", None],
+                                                       "session_id": ["111_a", "112_a"]})})
+    assert selftest.check_payload(d, ALLOWED, FORBIDDEN) == []

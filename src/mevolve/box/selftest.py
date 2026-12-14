@@ -53,8 +53,9 @@ def _read_table(path: Path):
 def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]:
     """Problems with the payload under ``root``; empty when it holds only allowed mice.
 
-    A table must have a ``subject_id`` or ``session_id`` column, unless ``id_free`` names it; its
-    other text columns are scanned for held-out mouse IDs too."""
+    A table must have a ``subject_id`` or ``session_id`` column, unless ``id_free`` names it, and
+    every row must carry one of them; its other text columns are scanned for held-out mouse IDs
+    too."""
     allowed = {col: {str(v) for v in vals} for col, vals in allowed.items()}
     forbidden = {str(v) for v in forbidden}
     pattern = re.compile(r"(?<![0-9])(" + "|".join(map(re.escape, sorted(forbidden))) + r")(?![0-9])") \
@@ -66,9 +67,12 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
             continue                    # root control files only: the lists name the forbidden mice
         if path.suffix in TABLES:
             table = _read_table(path)
-            if not any(c in table.columns for c in ID_COLUMNS) and str(rel) not in id_free:
+            ids = [c for c in ID_COLUMNS if c in table.columns]
+            if not ids and str(rel) not in id_free:
                 problems.append(f"{rel}: table has no subject_id or session_id column and is not "
                                 "declared id-free")
+            elif ids and (n := int(table[ids].isna().all(axis=1).sum())):
+                problems.append(f"{rel}: {n} rows have no subject_id or session_id")
             for col in ID_COLUMNS:
                 if col in table.columns and col not in allowed:
                     problems.append(f"{rel}: has a {col} column but the payload lists no allowed {col}")
