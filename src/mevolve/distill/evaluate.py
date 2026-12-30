@@ -88,9 +88,9 @@ def _worker_env():
 
 
 def run(program_path: Path, generation: Path, validation: Path, workers: int, shape: dict | None = None,
-        n_starts: int | None = None, keep: int = 1, maxiter: int = 80) -> dict:
+        n_starts: int | None = None, keep: int = 3, maxiter: int = 80) -> dict:
     """Records per mouse for both cohorts, and the pooled starts. ``keep``: how many different pooled solutions each mouse
-    starts from (a second one changed no score on the pilot's best program)."""
+    starts from. One is not enough: q_learning3 scores 82.2 from its best pooled solution and 86.4 from three."""
     from mevolve.distill.payload import Payload
 
     path = str(Path(program_path).resolve())
