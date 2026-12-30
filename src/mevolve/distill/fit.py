@@ -36,9 +36,12 @@ def unbounded(prog: Program, p: dict) -> np.ndarray:
     return np.log(np.array(q) / (1 - np.array(q)))
 
 
-def predictions(prog: Program, p: dict, outcome, branches: bool = True):
+STRIDE = 4        # while fitting, the what-if branches start from every fourth trial; scores use every trial
+
+
+def predictions(prog: Program, p: dict, outcome, branches: bool = True, stride: int = 1):
     """Log-probabilities at every level for sessions ``outcome`` (S, T; -1 padding steps as an ignore); without
-    ``branches``, on the real path only."""
+    ``branches``, on the real path only; with ``stride``, the branches of trials 0, stride, 2 stride, ... only."""
     def upd(z, o):
         return jnp.asarray(prog.update(z, CHOICE[o], REWARD[o], p), jnp.float64)
 
@@ -55,12 +58,13 @@ def predictions(prog: Program, p: dict, outcome, branches: bool = True):
     flat = z.reshape(-1, z.shape[-1])
     if not branches:
         return {"factual": jax.vmap(logp)(flat).reshape(*outcome.shape, 3)}, z
-    z1 = jax.vmap(lambda a: fan(a, five))(flat)                                  # N,5,k
-    z2 = jax.vmap(jax.vmap(lambda a: fan(a, five)))(z1)                          # N,5,5,k
     S, T = outcome.shape
+    some = z[:, ::stride].reshape(-1, z.shape[-1])
+    z1 = jax.vmap(lambda a: fan(a, five))(some)                                  # N,5,k
+    z2 = jax.vmap(jax.vmap(lambda a: fan(a, five)))(z1)                          # N,5,5,k
     return {"factual": jax.vmap(logp)(flat).reshape(S, T, 3),
-            "one_step": jax.vmap(jax.vmap(logp))(z1).reshape(S, T, 5, 3),
-            "two_step": jax.vmap(jax.vmap(jax.vmap(logp)))(z2).reshape(S, T, 25, 3)}, z
+            "one_step": jax.vmap(jax.vmap(logp))(z1).reshape(S, -1, 5, 3),
+            "two_step": jax.vmap(jax.vmap(jax.vmap(logp)))(z2).reshape(S, -1, 25, 3)}, z
 
 
 def weights(outcome) -> dict:
@@ -74,15 +78,16 @@ def kl(target, logq):
     return jnp.sum(jnp.exp(target) * (target - logq), axis=-1)
 
 
-def level_sums(prog: Program, p: dict, d: dict, branches: bool = True) -> dict:
-    q, _ = predictions(prog, p, d["outcome"], branches)
+def level_sums(prog: Program, p: dict, d: dict, branches: bool = True, stride: int = 1) -> dict:
+    q, _ = predictions(prog, p, d["outcome"], branches, stride)
     w = weights(d["outcome"])
-    return {l: (jnp.sum(w[l] * kl(d[l], q[l])), jnp.sum(w[l])) for l in q}
+    step = {"factual": 1, "one_step": stride, "two_step": stride}
+    return {l: (jnp.sum(w[l][:, ::step[l]] * kl(d[l][:, ::step[l]], q[l])), jnp.sum(w[l][:, ::step[l]])) for l in q}
 
 
 def loss(prog: Program, u, d: dict, ref) -> jnp.ndarray:
     """``ref`` holds the constant's KL per level: three levels, or only the first (the control search)."""
-    s = level_sums(prog, bounded(prog, u), d, branches=len(ref) > 1)
+    s = level_sums(prog, bounded(prog, u), d, branches=len(ref) > 1, stride=STRIDE)
     return sum(s[l][0] / s[l][1] / r for l, r in zip(LEVELS, ref)) / len(ref)
 
 
@@ -298,7 +303,9 @@ def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, deta
     d = {k: v for k, v in d.items() if k != "teacher"}
     fit = {k: jnp.asarray(v[0]) for k, v in d.items() if k != "mouse"}
     held = {k: v[1] for k, v in d.items() if k != "mouse"}
-    best = min((minimize(prog, np.array(u), fit, ref, maxiter) for u in starts), key=lambda r: r[1])
+    if len(starts) > 1:             # a short run from every start; only the best goes on
+        starts = [min((minimize(prog, np.array(u), fit, ref, min(25, maxiter)) for u in starts), key=lambda r: r[1])[0]]
+    best = minimize(prog, np.array(starts[0]), fit, ref, maxiter)
     p = bounded(prog, jnp.asarray(best[0]))
     q, _ = _predict(prog)(p, jnp.asarray(held["outcome"]))
     q = {k: np.asarray(v) for k, v in q.items()}
