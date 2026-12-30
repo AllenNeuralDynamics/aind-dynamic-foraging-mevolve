@@ -88,9 +88,9 @@ def _worker_env():
 
 
 def run(program_path: Path, generation: Path, validation: Path, workers: int, shape: dict | None = None,
-        n_starts: int | None = None, keep: int = 3, maxiter: int = 80) -> dict:
+        n_starts: int | None = None, keep: int = 3, maxiter: int = 600) -> dict:
     """Records per mouse for both cohorts, and the pooled starts. ``keep``: how many different pooled solutions each mouse
-    starts from. One is not enough: q_learning3 scores 82.2 from its best pooled solution and 86.4 from three."""
+    starts from. ``maxiter`` is a ceiling: most programs converge in 50 steps, some with 25 parameters need 300. One start is not enough: q_learning3 scores 82.2 from its best pooled solution and 86.4 from three."""
     from mevolve.distill.payload import Payload
 
     path = str(Path(program_path).resolve())
@@ -178,6 +178,29 @@ def shape_lines(records: list[dict]) -> list[str]:
     return lines
 
 
+def session_lines(records: list[dict], who: str) -> list[str]:
+    """How a mouse's sessions differ, and how much of that the program follows."""
+    out = ["", "Sessions of the same mouse differ. Mean prediction in each mouse's lowest and highest third of sessions, ranked by",
+           f"the {who} ({who} -> your program), and the share of the session-to-session change your program follows:"]
+    for i, name in ((1, "P(repeat last side)"), (3, "P(ignore)")):
+        lo, hi, xy = [], [], []
+        for r in records:
+            S = np.array(r["detail"]["sessions"])
+            if len(S) < 6:
+                continue
+            order = np.argsort(S[:, i])
+            k = len(S) // 3
+            lo.append(S[order[:k]][:, [i, i + 1]].mean(0))
+            hi.append(S[order[-k:]][:, [i, i + 1]].mean(0))
+            xy.append(S[:, [i, i + 1]] - S[:, [i, i + 1]].mean(0))
+        if not xy:
+            continue
+        x, y = np.concatenate(xy).T
+        (a, b), (c, d) = np.mean(lo, 0), np.mean(hi, 0)
+        out.append(f"  {name}: lowest third {a:.3f} -> {b:.3f}, highest third {c:.3f} -> {d:.3f}; followed {100 * (x @ y) / (x @ x):.0f}%")
+    return out
+
+
 def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, levels: tuple = LEVELS) -> str:
     """What Claude reads: the score by level, how each outcome moves the teacher and the program, where the
     predictions differ, and the fitted parameters. All details come from the generation mice."""
@@ -211,6 +234,7 @@ def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, lev
             if n > 200:
                 lines.append(f"  {name} {lab:10s} {100 * n / C[:, 0].sum():4.0f}% of trials, {100 * k / total:4.0f}% of error; "
                              f"repeat {a / max(nr, 1):.3f} -> {b / max(nr, 1):.3f}; ignore {c / n:.3f} -> {d / n:.3f}")
+    lines += session_lines(records, "mice" if control else "network")
     lines += ["", "Fitted parameters across the generation mice (median [10th to 90th percentile]):"]
     for name, (lo, hi) in (bounds or {}).items():
         v = np.array([r["params"][name] for r in records])

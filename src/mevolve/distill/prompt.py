@@ -66,11 +66,15 @@ Parameters that always fit at a bound are flagged; remove them or fix their role
 
 For each program you see its score, the score by level, how each outcome moves the network's predictions and \
 yours, the shape of those moves (how far an outcome moves the network from each starting point), what history predicts \
-the part your update misses, where in the session's recent history the two differ most, and the fitted parameters. \
+the part your update misses, where in the session's recent history the two differ most, how much of the change from \
+one session of a mouse to the next you follow, and the fitted parameters. \
 These details come from a separate group of mice, the generation mice. Read them as evidence about the network's \
 mechanism: a wrong average move means a wrong update size; a wrong shape means the update depends on the current \
 latent variables in another way (for example, a surprising choice may overwrite a preference instead of adding to it); \
-a low agreement (r), or a miss that history predicts, means the network's update depends on something yours ignores.
+a low agreement (r), or a miss that history predicts, means the network's update depends on something yours ignores. \
+Parameters are fixed per mouse, but the network's activity adapts to each session as it goes on: it learns from the \
+session's own trials how the mouse behaves today. A low share followed means your program has no latent variable that \
+does this.
 
 # Your answer
 
@@ -111,8 +115,8 @@ may be noise.
 
 """),
     (TASK[TASK.index("For each program you see its score, the score by level"):TASK.index("# Your answer")], """\
-For each program you see its score, where in the session's recent history the mice and your program differ most, and \
-the fitted parameters. These details come from a separate group of mice, the generation mice. Read them as evidence \
+For each program you see its score, where in the session's recent history the mice and your program differ most, how \
+much of the change from one session of a mouse to the next you follow, and the fitted parameters. These details come from a separate group of mice, the generation mice. Read them as evidence \
 about the mice's mechanism.
 
 """),

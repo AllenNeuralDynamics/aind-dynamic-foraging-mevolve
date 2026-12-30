@@ -242,6 +242,7 @@ def diagnose(d: dict, q: dict, engaged_only: bool = False) -> dict:
     """Sums over one mouse's score sessions: by context (teacher and program P(repeat), P(ignore), KL) and by
     one-step outcome (how far the side and engagement log-odds move, teacher against program). ``engaged_only``:
     the target is what the mouse did, so P(repeat) is taken on the trials it did not ignore."""
+    sessions = []       # per session: trials, mean P(repeat) and P(ignore), teacher and program
     ctx = {k: np.zeros((len(v), 7)) for k, v in BINS.items()}     # n, n_repeat, KL, P_rep teacher/program, P_ign t/p
     move = np.zeros((5, 12))     # per outcome: n, then sums for side (t, p, tt, pp, tp) and engagement (same)
     for s in range(d["outcome"].shape[0]):
@@ -263,6 +264,8 @@ def diagnose(d: dict, q: dict, engaged_only: bool = False) -> dict:
         idx = np.where(has, last, 0)
         rep_t = pt[np.arange(n), idx] / (pt[:, 0] + pt[:, 1])
         rep_g = pg[np.arange(n), idx] / (pg[:, 0] + pg[:, 1])
+        if has.sum() >= 50:
+            sessions.append([n, rep_t[has].mean(), rep_g[has].mean(), pt[:, 2].mean(), pg[:, 2].mean()])
         for name, b in contexts(o).items():
             for j in range(len(BINS[name])):
                 m = b == j
@@ -275,7 +278,7 @@ def diagnose(d: dict, q: dict, engaged_only: bool = False) -> dict:
             e, f = engage(a_t) - engage(t), engage(a_g) - engage(g)
             move[j] += [n, x.sum(), y.sum(), (x * x).sum(), (y * y).sum(), (x * y).sum(),
                         e.sum(), f.sum(), (e * e).sum(), (f * f).sum(), (e * f).sum(), 0]
-    return {"context": {k: v.tolist() for k, v in ctx.items()}, "move": move.tolist()}
+    return {"context": {k: v.tolist() for k, v in ctx.items()}, "move": move.tolist(), "sessions": np.array(sessions, float).tolist()}
 
 
 def choice_log_lik(d: dict, lp: np.ndarray) -> dict:
