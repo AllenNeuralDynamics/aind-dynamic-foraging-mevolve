@@ -1,0 +1,194 @@
+"""Fit and score one program on two cohorts: validation mice give the score, generation mice the feedback.
+
+``combined_score`` = 100 x the teacher's predictions explained: 1 minus the program's KL from the teacher over a
+constant prediction's, averaged over the three levels, on the validation mice's score sessions. 100 is the teacher
+itself, 0 a constant. The mice's own choices are scored too (private: Claude never sees them).
+"""
+from __future__ import annotations
+
+import contextlib
+import multiprocessing as mp
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+
+from mevolve.evaluate import _die_with_parent, from_json, json_call
+from mevolve.workers import WORKER_ENV
+
+LEVELS = ("factual", "one_step", "two_step")
+
+
+def _load(program_path: str):
+    from mevolve import isolation
+
+    if mp.parent_process() is not None:
+        isolation.install(program_path)
+    return _cached_program(program_path)
+
+
+_PROGRAMS: dict = {}
+
+
+def _cached_program(path: str):
+    from mevolve.distill import program
+
+    if path not in _PROGRAMS:
+        _PROGRAMS[path] = program.load(path)
+    return _PROGRAMS[path]
+
+
+def _warm_imports() -> None:
+    """Pool initializer: everything a fit imports lazily, before isolation starts."""
+    _die_with_parent()
+    import scipy.optimize  # noqa: F401
+    from mevolve.distill import fit  # noqa: F401
+
+
+def _inspect(path: str, shape: dict) -> dict:
+    from mevolve.distill import program
+    from mevolve.search.checks import ProgramRejected
+
+    prog = _load(path)
+    if (len(prog.params), prog.n_latent) != (shape["n_params"], shape["n_latent"]):
+        raise ProgramRejected("the loaded program differs from what its literals declare")
+    program.check_shapes(prog)
+    return {k: list(v) for k, v in prog.params.items()}
+
+
+def _start(path: str, d: dict, ref: list, seed: int) -> list:
+    from mevolve.distill import fit
+
+    import jax.numpy as jnp
+
+    d = {k: jnp.asarray(v) for k, v in d.items()}
+    return list(fit.pooled_start(_load(path), d, ref, seed))
+
+
+def _mouse(path: str, d: dict, starts: list, ref: list) -> dict:
+    from mevolve.distill import fit
+
+    t0 = time.time()
+    r = fit.fit_mouse(_load(path), d, starts, ref)
+    return {**r, "seconds": time.time() - t0}
+
+
+@contextlib.contextmanager
+def _worker_env():
+    """One single-threaded CPU JAX process per worker; spawned workers read these at start."""
+    env = {**WORKER_ENV, "JAX_PLATFORMS": "cpu"}
+    saved = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
+def run(program_path: Path, generation: Path, validation: Path, workers: int, shape: dict | None = None,
+        n_starts: int | None = None, keep: int = 2) -> dict:
+    """Records per mouse for both cohorts, and the pooled starts."""
+    from mevolve.distill.payload import Payload
+
+    path = str(Path(program_path).resolve())
+    gen, val = Payload(generation), Payload(validation)
+    ref = [gen.meta["ref"][l] for l in LEVELS]
+    pooled = gen.pooled(n_mice=16, per_mouse=2)
+    t0 = time.time()
+    with _worker_env(), mp.get_context("spawn").Pool(workers, initializer=_warm_imports) as pool:
+        call = lambda fn, args: pool.apply_async(json_call, (fn, args))      # noqa: E731
+        bounds = from_json(call(_inspect, (path, shape)).get()) if shape else None
+        starts = [from_json(r.get()) for r in [call(_start, (path, pooled, ref, seed)) for seed in range(n_starts or workers)]]
+        starts.sort(key=lambda s: s[1])
+        chosen = [starts[0][0]]
+        for u, _ in starts[1:]:                 # the next best that is a different solution
+            if len(chosen) < keep and np.abs(np.tanh(np.array(u) / 4) - np.tanh(np.array(chosen[0]) / 4)).max() > 0.1:
+                chosen.append(u)
+        t1 = time.time()
+        jobs = [(c, m) for c, p in enumerate((gen, val)) for m in range(len(p.mice))]
+        results = [call(_mouse, (path, (gen, val)[c].mouse(m), chosen, ref)) for c, m in jobs]
+        records = [from_json(r.get()) for r in results]
+    k = len(gen.mice)
+    return {"generation": records[:k], "validation": records[k:], "bounds": bounds, "pooled_losses": [s[1] for s in starts],
+            "n_chosen": len(chosen), "seconds": {"pooled": t1 - t0, "mice": time.time() - t1}}
+
+
+def explained(records: list[dict]) -> dict:
+    """1 - KL / constant's KL per level, pooled over mice by predictions, and their mean."""
+    out = {}
+    for l in LEVELS:
+        a = np.array([r["levels"][l] for r in records])
+        out[l] = float(1 - a[:, 0].sum() / a[:, 2].sum())
+    out["mean"] = float(np.mean([out[l] for l in LEVELS]))
+    return out
+
+
+def choices(records: list[dict]) -> dict:
+    """Per-trial likelihood of the mice's own choices under the program and the teacher."""
+    out = {}
+    for who, key in (("program", "choice"), ("teacher", "choice_teacher")):
+        for kind in ("three", "lr"):
+            out[f"{who}_{kind}"] = float(np.exp(sum(r[key][kind] for r in records) / sum(r[key][f"n_{kind}"] for r in records)))
+    return out
+
+
+def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None) -> str:
+    """What Claude reads: the score by level, how each outcome moves the teacher and the program, where the
+    predictions differ, and the fitted parameters. All details come from the generation mice."""
+    from mevolve.distill.fit import BINS, OUTCOMES
+
+    lines = [f"Score {100 * val['mean']:.2f} on the validation mice (100 = the network's predictions exactly).",
+             f"Generation mice: {100 * gen['mean']:.2f}. By level: now {100 * gen['factual']:.1f}, after each possible outcome "
+             f"{100 * gen['one_step']:.1f}, after each pair of outcomes {100 * gen['two_step']:.1f}.", "",
+             "How one outcome moves the predictions (log-odds; network -> your program; r = agreement across trials).",
+             "Side: toward the chosen side (for an ignored trial: away from indifference). Engagement: licking vs ignoring."]
+    M = np.sum([np.array(r["detail"]["move"]) for r in records], axis=0)
+    for j, name in enumerate(OUTCOMES):
+        n, x, y, xx, yy, xy, e, f, ee, ff, ef, _ = M[j]
+
+        def corr(a, b, aa, bb, ab):
+            va, vb = aa / n - (a / n) ** 2, bb / n - (b / n) ** 2
+            return (ab / n - a * b / n ** 2) / np.sqrt(va * vb) if va > 1e-12 and vb > 1e-12 else float("nan")
+        lines.append(f"  {name:17s} side {x / n:+.2f} -> {y / n:+.2f} (r {corr(x, y, xx, yy, xy):.2f}, SD "
+                     f"{np.sqrt(max(xx / n - (x / n) ** 2, 0)):.2f} -> {np.sqrt(max(yy / n - (y / n) ** 2, 0)):.2f}); "
+                     f"engagement {e / n:+.2f} -> {f / n:+.2f} (r {corr(e, f, ee, ff, ef):.2f})")
+    lines += ["", "Predictions for the next trial by context: share of the total error, P(repeat last side) and P(ignore),",
+              "network -> your program:"]
+    total = sum(np.array(r["detail"]["context"]["trial"])[:, 2].sum() for r in records)
+    for name, labels in BINS.items():
+        C = np.sum([np.array(r["detail"]["context"][name]) for r in records], axis=0)
+        for lab, (n, nr, k, a, b, c, d) in zip(labels, C):
+            if n > 200:
+                lines.append(f"  {name} {lab:10s} {100 * n / C[:, 0].sum():4.0f}% of trials, {100 * k / total:4.0f}% of error; "
+                             f"repeat {a / max(nr, 1):.3f} -> {b / max(nr, 1):.3f}; ignore {c / n:.3f} -> {d / n:.3f}")
+    lines += ["", "Fitted parameters across the generation mice (median [10th to 90th percentile]):"]
+    for name, (lo, hi) in (bounds or {}).items():
+        v = np.array([r["params"][name] for r in records])
+        at = float(np.mean((v <= lo + 0.01 * (hi - lo)) | (v >= hi - 0.01 * (hi - lo))))
+        q = np.quantile(v, [0.1, 0.5, 0.9])
+        lines.append(f"  {name} {q[1]:.3g} [{q[0]:.3g} to {q[2]:.3g}] (bounds {lo:g} to {hi:g})"
+                     + (f"  <- at a bound for {at:.0%} of mice" if at > 0.3 else ""))
+    return "\n".join(lines)
+
+
+def evaluate_program(program_path: Path, generation: Path, validation: Path, workers: int, max_params: int,
+                     max_latent: int) -> dict:
+    """Shinka's metrics for one candidate; raises ``ProgramRejected`` if the static checks fail."""
+    from mevolve.search.checks import check_source
+
+    t0 = time.time()
+    shape = check_source(Path(program_path).read_text(), max_params, max_latent)
+    r = run(program_path, generation, validation, workers, shape)
+    val, gen = explained(r["validation"]), explained(r["generation"])
+    slim = [{k: x[k] for k in ("mouse", "params", "fit_loss", "iterations", "levels", "choice", "choice_teacher", "seconds")}
+            for x in r["validation"]]
+    return {"combined_score": 100 * val["mean"],
+            "public": {"validation_score": round(100 * val["mean"], 3), "generation_score": round(100 * gen["mean"], 3),
+                       **{f"validation_{l}": round(100 * val[l], 2) for l in LEVELS}, **shape},
+            "private": {"validation": val, "generation": gen, "validation_choices": choices(r["validation"]),
+                        "generation_choices": choices(r["generation"]), "pooled_losses": r["pooled_losses"],
+                        "n_starts_used": r["n_chosen"], "seconds": time.time() - t0, "stage_seconds": r["seconds"],
+                        "validation_mice": slim},
+            "text_feedback": feedback(val, gen, r["generation"], r["bounds"])}

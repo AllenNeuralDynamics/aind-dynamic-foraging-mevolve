@@ -1,0 +1,233 @@
+"""Fit a program to the teacher's predictions, and describe where it departs from them.
+
+Loss: the KL divergence from the teacher's (left, right, ignore) distribution to the program's, averaged
+within each level (factual; one-step branches whose outcome did not happen; two-step branches whose first
+outcome did not happen), each level divided by the KL of a constant prediction (``REF``) and averaged over
+the three levels. 0 = the teacher exactly, 1 = no better than a constant.
+
+Two stages, because single starts get stuck (study 42, round 1). ``pooled_start``: one parameter set for
+sessions of many mice, many random starts spread over the bounds, the best refined by L-BFGS. ``fit_mouse``:
+each mouse from the best pooled solutions.
+"""
+from __future__ import annotations
+
+import functools
+
+import jax
+
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp  # noqa: E402
+import numpy as np  # noqa: E402
+
+from .program import CHOICE, REWARD, Program  # noqa: E402
+
+LEVELS = ("factual", "one_step", "two_step")
+OUTCOMES = ("left unrewarded", "left rewarded", "right unrewarded", "right rewarded", "ignored")
+BIG = 1e6
+
+
+def bounded(prog: Program, u):
+    return {k: lo + (hi - lo) * jax.nn.sigmoid(u[i]) for i, (k, (lo, hi)) in enumerate(prog.params.items())}
+
+
+def unbounded(prog: Program, p: dict) -> np.ndarray:
+    q = [np.clip((p[k] - lo) / (hi - lo), 1e-5, 1 - 1e-5) for k, (lo, hi) in prog.params.items()]
+    return np.log(np.array(q) / (1 - np.array(q)))
+
+
+def predictions(prog: Program, p: dict, outcome):
+    """Log-probabilities at every level for sessions ``outcome`` (S, T; -1 padding steps as an ignore)."""
+    def upd(z, o):
+        return jnp.asarray(prog.update(z, CHOICE[o], REWARD[o], p), jnp.float64)
+
+    def logp(z):
+        return jax.nn.log_softmax(jnp.asarray(prog.predict(z, p), jnp.float64))
+
+    def session(o):
+        z0 = jnp.asarray(prog.init_latents(p), jnp.float64)
+        _, z = jax.lax.scan(lambda z, x: (upd(z, x), z), z0, o)
+        return z
+    z = jax.vmap(session)(jnp.where(outcome < 0, 4, outcome))                    # S,T,k
+    five = jnp.arange(5)
+    fan = jax.vmap(upd, (None, 0))
+    flat = z.reshape(-1, z.shape[-1])
+    z1 = jax.vmap(lambda a: fan(a, five))(flat)                                  # N,5,k
+    z2 = jax.vmap(jax.vmap(lambda a: fan(a, five)))(z1)                          # N,5,5,k
+    S, T = outcome.shape
+    return {"factual": jax.vmap(logp)(flat).reshape(S, T, 3),
+            "one_step": jax.vmap(jax.vmap(logp))(z1).reshape(S, T, 5, 3),
+            "two_step": jax.vmap(jax.vmap(jax.vmap(logp)))(z2).reshape(S, T, 25, 3)}, z
+
+
+def weights(outcome) -> dict:
+    """Which trials and branches count: every real trial; the branches whose first outcome did not happen."""
+    real = (outcome >= 0)
+    not_taken = (jnp.arange(5) != outcome[..., None]) & real[..., None]
+    return {"factual": real * 1.0, "one_step": not_taken * 1.0, "two_step": jnp.repeat(not_taken, 5, axis=-1) * 1.0}
+
+
+def kl(target, logq):
+    return jnp.sum(jnp.exp(target) * (target - logq), axis=-1)
+
+
+def level_sums(prog: Program, p: dict, d: dict) -> dict:
+    q, _ = predictions(prog, p, d["outcome"])
+    w = weights(d["outcome"])
+    return {l: (jnp.sum(w[l] * kl(d[l], q[l])), jnp.sum(w[l])) for l in LEVELS}
+
+
+def loss(prog: Program, u, d: dict, ref) -> jnp.ndarray:
+    s = level_sums(prog, bounded(prog, u), d)
+    return sum(s[l][0] / s[l][1] / ref[i] for i, l in enumerate(LEVELS)) / len(LEVELS)
+
+
+@functools.lru_cache(maxsize=8)
+def _compiled(prog: Program):
+    f = lambda u, d, ref: loss(prog, u, d, ref)     # noqa: E731
+    return jax.jit(f), jax.jit(jax.value_and_grad(f))
+
+
+def minimize(prog: Program, u0, d: dict, ref, maxiter: int) -> tuple[np.ndarray, float, int]:
+    from scipy.optimize import minimize as sp_minimize
+
+    _, vg = _compiled(prog)
+
+    def fun(u):
+        v, g = vg(jnp.asarray(u), d, ref)
+        v, g = float(v), np.asarray(g, float)
+        return (v, g) if np.isfinite(v) and np.isfinite(g).all() else (BIG, np.zeros_like(g))
+    r = sp_minimize(fun, u0, jac=True, method="L-BFGS-B", bounds=[(-12, 12)] * len(u0),
+                    options={"maxiter": maxiter, "ftol": 1e-7, "gtol": 1e-6})
+    return r.x, float(r.fun), int(r.nit)
+
+
+def pooled_start(prog: Program, d: dict, ref, seed: int, n_screen: int = 32, maxiter: int = 120) -> tuple[list, float]:
+    """The best of ``n_screen`` random parameter sets (uniform within the bounds), refined."""
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(0.03, 0.97, (n_screen, len(prog.params)))
+    us = np.log(x / (1 - x))
+    f, _ = _compiled(prog)
+    values = np.array([float(f(jnp.asarray(u), d, ref)) for u in us])
+    values[~np.isfinite(values)] = BIG
+    u, v, _ = minimize(prog, us[int(np.argmin(values))], d, ref, maxiter)
+    return u.tolist(), v
+
+
+# --- diagnostics -------------------------------------------------------------------------------------------
+
+def side(lp):
+    return lp[..., 1] - lp[..., 0]
+
+
+def engage(lp):
+    return np.logaddexp(lp[..., 0], lp[..., 1]) - lp[..., 2]
+
+
+def contexts(outcome: np.ndarray) -> dict[str, np.ndarray]:
+    """Per real trial of one session, the bins of what happened before it (label index, -1 = none)."""
+    n = len(outcome)
+    out = {k: np.full(n, -1) for k in ("last outcome", "same-side run", "losses in a row", "ignores in a row", "trial")}
+    run = losses = ign = 0
+    last = None
+    for t in range(n):
+        out["trial"][t] = np.searchsorted([10, 50, 200, 400], t, side="right")
+        out["ignores in a row"][t] = [0, 1, 2, 2][ign] if ign < 4 else 3
+        if last is not None:
+            out["last outcome"][t] = (1 if rew else 0) if ign == 0 else 2
+            out["same-side run"][t] = np.searchsorted([1, 2, 4, 9], run, side="left")
+            out["losses in a row"][t] = min(losses, 4)
+        o = outcome[t]
+        if o == 4:
+            ign += 1
+            continue
+        ign, s, rew = 0, o // 2, o % 2
+        run = run + 1 if s == last else 1
+        losses = 0 if rew else (losses + 1 if s == last else 1)
+        last = s
+    return out
+
+
+BINS = {"last outcome": ("unrewarded", "rewarded", "ignored"),
+        "same-side run": ("1", "2", "3-4", "5-9", "10+"),
+        "losses in a row": ("0", "1", "2", "3", "4+"),
+        "ignores in a row": ("0", "1", "2-3", "4+"),
+        "trial": ("1-10", "11-50", "51-200", "201-400", "401+")}
+
+
+def diagnose(d: dict, q: dict) -> dict:
+    """Sums over one mouse's score sessions: by context (teacher and program P(repeat), P(ignore), KL) and by
+    one-step outcome (how far the side and engagement log-odds move, teacher against program)."""
+    ctx = {k: np.zeros((len(v), 7)) for k, v in BINS.items()}     # n, n_repeat, KL, P_rep teacher/program, P_ign t/p
+    move = np.zeros((5, 12))     # per outcome: n, then sums for side (t, p, tt, pp, tp) and engagement (same)
+    for s in range(d["outcome"].shape[0]):
+        o = d["outcome"][s]
+        n = int((o >= 0).sum())
+        if not n:
+            continue
+        o = o[:n].astype(int)
+        t, g = d["factual"][s, :n].astype(float), q["factual"][s, :n]
+        k = (np.exp(t) * (t - g)).sum(-1)
+        last = np.full(n, -1)
+        seen = -1
+        for i in range(n):
+            last[i] = seen
+            if o[i] < 4:
+                seen = o[i] // 2
+        pt, pg = np.exp(t), np.exp(g)
+        has = last >= 0
+        idx = np.where(has, last, 0)
+        rep_t = pt[np.arange(n), idx] / (pt[:, 0] + pt[:, 1])
+        rep_g = pg[np.arange(n), idx] / (pg[:, 0] + pg[:, 1])
+        for name, b in contexts(o).items():
+            for j in range(len(BINS[name])):
+                m = b == j
+                r = m & has
+                ctx[name][j] += [m.sum(), r.sum(), k[m].sum(), rep_t[r].sum(), rep_g[r].sum(), pt[m, 2].sum(), pg[m, 2].sum()]
+        for j in range(5):
+            a_t, a_g = d["one_step"][s, :n, j].astype(float), q["one_step"][s, :n, j]
+            sgn = np.where(j < 2, -1.0, 1.0) if j < 4 else np.sign(side(t))        # toward the chosen side; for an
+            x, y = sgn * (side(a_t) - side(t)), sgn * (side(a_g) - side(g))        # ignore: away from indifference
+            e, f = engage(a_t) - engage(t), engage(a_g) - engage(g)
+            move[j] += [n, x.sum(), y.sum(), (x * x).sum(), (y * y).sum(), (x * y).sum(),
+                        e.sum(), f.sum(), (e * e).sum(), (f * f).sum(), (e * f).sum(), 0]
+    return {"context": {k: v.tolist() for k, v in ctx.items()}, "move": move.tolist()}
+
+
+def choice_log_lik(d: dict, lp: np.ndarray) -> dict:
+    """The mouse's own choices on its score sessions: 3-way, and left/right on engaged trials."""
+    o = np.asarray(d["outcome"]).astype(int)
+    real, eng = o >= 0, (o >= 0) & (o < 4)
+    c = np.where(o == 4, 2, o // 2)
+    three = np.take_along_axis(lp, np.where(real, c, 0)[..., None], -1)[..., 0]
+    lr = three - np.logaddexp(lp[..., 0], lp[..., 1])
+    return {"three": float(three[real].sum()), "n_three": int(real.sum()), "lr": float(lr[eng].sum()), "n_lr": int(eng.sum())}
+
+
+def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, detail: bool = True) -> dict:
+    """Fit on the mouse's fit sessions from each start, keep the lowest loss, score its score sessions."""
+    fit = {k: jnp.asarray(v[0]) for k, v in d.items() if k != "mouse"}
+    held = {k: v[1] for k, v in d.items() if k != "mouse"}
+    best = min((minimize(prog, np.array(u), fit, ref, maxiter) for u in starts), key=lambda r: r[1])
+    p = bounded(prog, jnp.asarray(best[0]))
+    q, _ = _predict(prog)(p, jnp.asarray(held["outcome"]))
+    q = {k: np.asarray(v) for k, v in q.items()}
+    w = {k: np.asarray(v) for k, v in weights(jnp.asarray(held["outcome"])).items()}
+    out = {"mouse": d["mouse"], "params": {k: float(v) for k, v in p.items()}, "fit_loss": best[1], "iterations": best[2],
+           "levels": {}}
+    fw = {k: np.asarray(v) for k, v in weights(fit["outcome"]).items()}
+    for l in LEVELS:
+        mean = np.log((np.exp(np.asarray(fit[l], float)) * fw[l][..., None]).reshape(-1, 3).sum(0) / fw[l].sum())
+        t = held[l].astype(float)
+        out["levels"][l] = [float((w[l] * (np.exp(t) * (t - q[l])).sum(-1)).sum()), float(w[l].sum()),
+                            float((w[l] * (np.exp(t) * (t - mean)).sum(-1)).sum())]     # KL sum, count, constant's KL sum
+    out["choice"] = choice_log_lik(held, q["factual"])
+    out["choice_teacher"] = choice_log_lik(held, held["factual"].astype(float))
+    if detail:
+        out["detail"] = diagnose(held, q)
+    return out
+
+
+@functools.lru_cache(maxsize=8)
+def _predict(prog: Program):
+    return jax.jit(lambda p, o: predictions(prog, p, o))

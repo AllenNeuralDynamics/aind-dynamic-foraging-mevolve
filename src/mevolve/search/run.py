@@ -63,6 +63,9 @@ DEFAULTS = {
     "snapshot_minutes": None, "snapshot_dir": None,     # snapshots on shared disk, for --resume (#65)
     "stop_se": None, "stop_window": None,   # stopping rule (#63): stop after stop_window proposals without the
                                             # best rising more than stop_se above its anchor; both or neither
+    "evaluator": "likelihood",  # or "distill" (studies 42): programs scored against a frozen GRU; generation and
+                                # validation are then payload directories (mevolve.distill.payload)
+    "score_noise": 0.05,        # distill: the score difference the prompt calls noise
     "mode": "search",   # or "simplify" (ADR 0006): rewrite seed_programs to lower Halstead effort above the floor
     "floor": None,      # simplify: the validation score (x100) a correct program must reach
     "seed_programs": [],    # simplify: program files, one island each (the first on island 0); replaces seeds
@@ -85,8 +88,13 @@ def load_config(path: Path) -> dict:
             raise ValueError(f"{key} has an unset variable: {value}")
         return out
 
+    if config["evaluator"] not in ("likelihood", "distill"):
+        raise ValueError(f"evaluator is {config['evaluator']!r}, not 'likelihood' or 'distill'")
+    distill = config["evaluator"] == "distill"
+    if distill and (config["mode"] != "search" or config["simulated"] or config["freeze"] or config["cohorts"]):
+        raise ValueError("a distill search takes payload directories, not a freeze, cohorts, simulated data or simplify")
     for key in ("results_dir", "out_dir", "seed_cache", "freeze", "cohorts", "embedding_python", "stage_dir",
-                "snapshot_dir"):
+                "snapshot_dir", *(("generation", "validation") if distill else ())):
         if config[key]:
             config[key] = expand(key, config[key])
     config["seeds"] = [expand("seeds", s) for s in config["seeds"]]      # literature names or program files
@@ -102,7 +110,8 @@ def load_config(path: Path) -> dict:
     unknown = set(config) - set(DEFAULTS)
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
-    data_keys = () if config["simulated"] else ("freeze", "cohorts", "generation", "validation")
+    data_keys = (() if config["simulated"] else ("generation", "validation") if distill
+                 else ("freeze", "cohorts", "generation", "validation"))
     missing = [k for k in ("results_dir", "out_dir") + data_keys if not config[k]]
     if missing:
         raise ValueError(f"config needs {missing}")
@@ -186,6 +195,10 @@ def initial_program(config: dict) -> str:
     """Shinka's initial program, on island 0: the template, or a simplify run's first seed program."""
     from .seeds import TEMPLATE, seed_name_and_source
 
+    if config["evaluator"] == "distill":
+        from mevolve.distill import search as distill
+
+        return distill.template()
     return seed_name_and_source(config["seed_programs"][0])[1] if config["mode"] == "simplify" else TEMPLATE
 
 
@@ -237,6 +250,10 @@ def evaluator_digest() -> str:
 
 def seed_metrics(name: str, code: str, config: dict) -> dict:
     """A literature seed's evaluation, cached by code, data, cohorts, evaluator source and settings."""
+    if config["evaluator"] == "distill":
+        from mevolve.distill import search as distill
+
+        return distill.seed_metrics(name, code, config)
     from .shinka_eval import evaluate_program
 
     if config["simulated"]:     # the subjects are the two files' exact bytes
@@ -299,18 +316,22 @@ def build_runner(config: dict, task_message: str, embedding_model: str | None = 
     own_job = config["eval_launch"] == "job"
     repeat_cache = (Path(config["stage_dir"]) if srun else results_dir) / "repeat_cache"
     job_args = [*config["eval_job_args"], f"--time={config['eval_time']}"] if own_job else None
+    cached = {"repeat_cache": str(repeat_cache)} if config["repeat_cache"] else {}
+    if config["evaluator"] == "distill":
+        from mevolve.distill import search as distill
     job = LocalJobConfig(
-        eval_program_path=str(Path(shinka_eval.__file__).resolve()),
+        eval_program_path=str(distill.SCRIPT if config["evaluator"] == "distill" else Path(shinka_eval.__file__).resolve()),
         python_executable=(srun_python(results_dir, Path(config["stage_dir"]), config["workers"], job_args)
                            if srun else sys.executable),
         numeric_threads_per_job=1,      # Slurm limits an evaluation job's run; Shinka's clock also counts the queue
         time=add_times(config["eval_time"], config["eval_queue_time"]) if own_job else config["eval_time"],
-        extra_cmd_args={**({"simulated_generation": config["simulated"]["generation"],
+        extra_cmd_args={**distill.eval_args(config), **cached} if config["evaluator"] == "distill" else
+                       {**({"simulated_generation": config["simulated"]["generation"],
                             "simulated_validation": config["simulated"]["validation"]} if config["simulated"] else
                            {"freeze": str(config["freeze"]), "cohorts": str(config["cohorts"]),
                             "generation": config["generation"], "validation": config["validation"]}),
                         "workers": config["workers"], "max_em": config["max_em"], "n_draws": config["n_draws"],
-                        **({"repeat_cache": str(repeat_cache)} if config["repeat_cache"] else {}),
+                        **cached,
                         "max_params": config["max_params"], "max_latent": config["max_latent"],
                         **({"floor": config["floor"], "seed_effort": seed_effort(config)}
                            if config["mode"] == "simplify" else {})})
@@ -522,7 +543,9 @@ def main(argv: list[str] | None = None) -> int:
 
     write_pricing_snapshot(results_dir)
     simplifying = config["mode"] == "simplify"
-    task_message = prompt.task_message(config["library_in_prompt"], tuple(config["library_exclude"]),
+    if config["evaluator"] == "distill":
+        from mevolve.distill import search as distill
+    task_message = distill.task_message(config) if config["evaluator"] == "distill" else prompt.task_message(config["library_in_prompt"], tuple(config["library_exclude"]),
                                        config["max_params"], config["max_latent"],
                                        config["floor"] if simplifying else None)
     with embedding_server(config["embedding_python"]) as embedding_model:     # first: a bad setup fails before any fit
