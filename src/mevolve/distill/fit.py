@@ -36,6 +36,7 @@ def unbounded(prog: Program, p: dict) -> np.ndarray:
     return np.log(np.array(q) / (1 - np.array(q)))
 
 
+TRIAL_RUN = 80    # iterations given to every start of a mouse before only the best goes on
 STRIDE = 4        # while fitting, the what-if branches start from every fourth trial; scores use every trial
 
 
@@ -303,8 +304,8 @@ def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, deta
     d = {k: v for k, v in d.items() if k != "teacher"}
     fit = {k: jnp.asarray(v[0]) for k, v in d.items() if k != "mouse"}
     held = {k: v[1] for k, v in d.items() if k != "mouse"}
-    if len(starts) > 1:             # a short run from every start; only the best goes on
-        starts = [min((minimize(prog, np.array(u), fit, ref, min(25, maxiter)) for u in starts), key=lambda r: r[1])[0]]
+    if len(starts) > 1:             # a trial run from every start; only the best goes on
+        starts = [min((minimize(prog, np.array(u), fit, ref, min(TRIAL_RUN, maxiter)) for u in starts), key=lambda r: r[1])[0]]
     best = minimize(prog, np.array(starts[0]), fit, ref, maxiter)
     p = bounded(prog, jnp.asarray(best[0]))
     q, _ = _predict(prog)(p, jnp.asarray(held["outcome"]))

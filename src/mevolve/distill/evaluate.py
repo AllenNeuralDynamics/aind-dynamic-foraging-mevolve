@@ -88,8 +88,9 @@ def _worker_env():
 
 
 def run(program_path: Path, generation: Path, validation: Path, workers: int, shape: dict | None = None,
-        n_starts: int | None = None, keep: int = 3, maxiter: int = 600) -> dict:
-    """Records per mouse for both cohorts, and the pooled starts. ``keep``: how many different pooled solutions each mouse
+        n_starts: int = 24, keep: int = 3, maxiter: int = 600) -> dict:
+    """Records per mouse for both cohorts, and the pooled starts. ``n_starts``: attempts of the pooled stage, a fixed number so
+    that a score does not depend on the CPUs. ``keep``: how many different pooled solutions each mouse
     starts from. ``maxiter`` is a ceiling: most programs converge in 50 steps, some with 25 parameters need 300. One start is not enough: q_learning3 scores 82.2 from its best pooled solution and 86.4 from three."""
     from mevolve.distill.payload import Payload
 
@@ -103,7 +104,7 @@ def run(program_path: Path, generation: Path, validation: Path, workers: int, sh
     with _worker_env(), mp.get_context("spawn").Pool(workers, initializer=_warm_imports) as pool:
         call = lambda fn, args: pool.apply_async(json_call, (fn, args))      # noqa: E731
         bounds = from_json(call(_inspect, (path, shape)).get()) if shape else None
-        starts = [from_json(r.get()) for r in [call(_start, (path, pooled, ref, seed)) for seed in range(n_starts or workers)]]
+        starts = [from_json(r.get()) for r in [call(_start, (path, pooled, ref, seed)) for seed in range(n_starts)]]
         starts.sort(key=lambda s: s[1])
         chosen = [starts[0][0]]
         for u, _ in starts[1:]:                 # the next best that is a different solution
