@@ -142,6 +142,42 @@ def choices(records: list[dict]) -> dict:
     return out
 
 
+def _labels(edges: tuple) -> list[str]:
+    e = [f"{x:g}" for x in edges]
+    return [f"below {e[0]}", *(f"{a} to {b}" for a, b in zip(e, e[1:])), f"above {e[-1]}"]
+
+
+def shape_lines(records: list[dict]) -> list[str]:
+    """The shape of the update: moves by the network's current log-odds, and which history the program's side move misses."""
+    from mevolve.distill.fit import ENGAGE_EDGES, FEATURES, SIDE_EDGES, STRENGTH_EDGES
+
+    def total(key):
+        return np.sum([np.array(r["detail"]["map"][key]) for r in records], axis=0)
+
+    def row(M, labels):
+        return "; ".join(f"{lab}: {t / n:+.2f} -> {g / n:+.2f}" for lab, (n, t, g, _, _) in zip(labels, M) if n > 300)
+    lines = ["", "The shape of the update: how far an outcome moves the log-odds, by where the network stands before it",
+             "(network -> your program).",
+             "Side, toward the chosen side, by the chosen side's log-odds before the lick:"]
+    lines += [f"  {k}: {row(total(k), _labels(SIDE_EDGES))}" for k in ("rewarded", "unrewarded")]
+    lines += ["Side, on an ignored trial, by the strength of the preference before it:",
+              f"  {row(total('ignored'), _labels(STRENGTH_EDGES))}",
+              "Engagement (licking vs ignoring), by the engagement log-odds before the outcome:"]
+    lines += [f"  {k}: {row(total(f'engagement, {k}'), _labels(ENGAGE_EDGES))}" for k in ("rewarded", "unrewarded", "ignored")]
+    lines += ["", "What the program's side move misses (network minus program), regressed on the history before the trial",
+              "(effect of one standard deviation, in log-odds; the strongest four):"]
+    for k in ("rewarded", "unrewarded"):
+        A, b, yy, n = (sum(np.array(r["detail"]["miss"][k][i]) for r in records) for i in range(4))
+        sd = np.sqrt(np.maximum(np.diag(A)[1:] / n - (A[0, 1:] / n) ** 2, 1e-12))
+        w = np.linalg.solve(A + 1e-6 * n * np.eye(len(A)), b)
+        var = yy / n - (b[0] / n) ** 2
+        r2 = (float(w @ b) / n - (b[0] / n) ** 2) / max(var, 1e-12)
+        top = np.argsort(-np.abs(w[1:] * sd))[:4]
+        lines.append(f"  {k} (SD of the miss {np.sqrt(max(var, 0)):.2f}, history explains {100 * max(r2, 0):.0f}% of it): "
+                     + "; ".join(f"{FEATURES[i]} {w[1 + i] * sd[i]:+.2f}" for i in top))
+    return lines
+
+
 def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, levels: tuple = LEVELS) -> str:
     """What Claude reads: the score by level, how each outcome moves the teacher and the program, where the
     predictions differ, and the fitted parameters. All details come from the generation mice."""
@@ -165,6 +201,7 @@ def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, lev
         lines.append(f"  {name:17s} side {x / n:+.2f} -> {y / n:+.2f} (r {corr(x, y, xx, yy, xy):.2f}, SD "
                      f"{np.sqrt(max(xx / n - (x / n) ** 2, 0)):.2f} -> {np.sqrt(max(yy / n - (y / n) ** 2, 0)):.2f}); "
                      f"engagement {e / n:+.2f} -> {f / n:+.2f} (r {corr(e, f, ee, ff, ef):.2f})")
+    lines += [] if control else shape_lines(records)
     lines += ["", "Predictions for the next trial by context: share of the total error, P(repeat last side) and P(ignore),",
               "mice -> your program:" if control else "network -> your program:"]
     total = sum(np.array(r["detail"]["context"]["trial"])[:, 2].sum() for r in records)

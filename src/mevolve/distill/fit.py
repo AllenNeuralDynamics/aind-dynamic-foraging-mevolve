@@ -160,6 +160,84 @@ BINS = {"last outcome": ("unrewarded", "rewarded", "ignored"),
         "trial": ("1-10", "11-50", "51-200", "201-400", "401+")}
 
 
+SIDE_EDGES = (-3, -1.5, 0, 1.5, 3)          # log-odds of the side the outcome chose, before the outcome
+STRENGTH_EDGES = (0.5, 1.5, 3)              # |side log-odds| before an ignored trial
+ENGAGE_EDGES = (0, 1.5, 3)                  # log-odds of licking against ignoring, before the outcome
+FEATURES = ("rewarded on the trial before", "a switch on the trial before", "rewards in the last 10 trials",
+            "share of the last 20 licks on the chosen side", "same-side run length (log)", "losses in a row",
+            "trials since the last reward (log)", "ignored trials in the last 20", "trial number / 100")
+
+
+def history(outcome: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per real trial of one session, what happened before it (``FEATURES``); the share of recent licks is given for
+    the right side (second array) because it depends on which side the outcome chooses."""
+    n = len(outcome)
+    F, right = np.zeros((n, len(FEATURES))), np.zeros(n)
+    licks, rewards, ignores = [], [], []
+    run, losses, since, last, switched, rew = 0, 0, 0, None, 0.0, 0.0
+    for t in range(n):
+        F[t] = (rew, switched, sum(rewards[-10:]), 0.0, np.log1p(run), min(losses, 6), np.log1p(since), sum(ignores[-20:]), t / 100)
+        right[t] = np.mean(licks[-20:]) if licks else 0.5
+        o = outcome[t]
+        ignores.append(o == 4)
+        if o == 4:
+            rewards.append(0)
+            since += 1
+            continue
+        s, rew = o // 2, float(o % 2)
+        switched = float(last is not None and s != last)
+        run = run + 1 if s == last else 1
+        losses = 0 if rew else (losses + 1 if s == last else 1)
+        since = 0 if rew else since + 1
+        last = s
+        licks.append(s)
+        rewards.append(rew)
+    return F, right
+
+
+def update_maps(d: dict, q: dict) -> dict:
+    """Sums for the shape of the update on one mouse's score sessions: how far each outcome moves the side and the
+    engagement log-odds, by where the teacher stands before it (``map``: n, teacher, program and squares), and the
+    normal equations of what the program's side move misses on the history before it (``miss``)."""
+    maps = {"rewarded": np.zeros((6, 5)), "unrewarded": np.zeros((6, 5)), "ignored": np.zeros((4, 5)),
+            **{f"engagement, {k}": np.zeros((4, 5)) for k in ("rewarded", "unrewarded", "ignored")}}
+    k = len(FEATURES) + 1
+    miss = {o: [np.zeros((k, k)), np.zeros(k), 0.0, 0] for o in ("rewarded", "unrewarded")}
+
+    def add(M, b, x, y):
+        for j in range(len(M)):
+            i = b == j
+            M[j] += [i.sum(), x[i].sum(), y[i].sum(), (x[i] ** 2).sum(), (y[i] ** 2).sum()]
+    for s in range(d["outcome"].shape[0]):
+        o = d["outcome"][s]
+        n = int((o >= 0).sum())
+        if not n:
+            continue
+        t0, g0 = d["factual"][s, :n].astype(float), q["factual"][s, :n]
+        t1, g1 = d["one_step"][s, :n].astype(float), q["one_step"][s, :n]
+        F, right = history(o[:n].astype(int))
+        for j in range(4):
+            sgn, name = (1 if j >= 2 else -1), ("rewarded" if j % 2 else "unrewarded")
+            x, y = sgn * (side(t1[:, j]) - side(t0)), sgn * (side(g1[:, j]) - side(g0))
+            add(maps[name], np.searchsorted(SIDE_EDGES, sgn * side(t0)), x, y)
+            Z = F.copy()
+            Z[:, 3] = right if j >= 2 else 1 - right
+            Z = np.c_[np.ones(n), Z]
+            m = miss[name]
+            m[0] += Z.T @ Z
+            m[1] += Z.T @ (x - y)
+            m[2] += float(((x - y) ** 2).sum())
+            m[3] += n
+            add(maps[f"engagement, {name}"], np.searchsorted(ENGAGE_EDGES, engage(t0)), engage(t1[:, j]) - engage(t0),
+                engage(g1[:, j]) - engage(g0))
+        sgn = np.sign(side(t0))
+        add(maps["ignored"], np.searchsorted(STRENGTH_EDGES, np.abs(side(t0))), sgn * (side(t1[:, 4]) - side(t0)),
+            sgn * (side(g1[:, 4]) - side(g0)))
+        add(maps["engagement, ignored"], np.searchsorted(ENGAGE_EDGES, engage(t0)), engage(t1[:, 4]) - engage(t0),
+            engage(g1[:, 4]) - engage(g0))
+    return {"map": {a: v.tolist() for a, v in maps.items()}, "miss": {a: [v[0].tolist(), v[1].tolist(), v[2], v[3]] for a, v in miss.items()}}
+
+
 def diagnose(d: dict, q: dict, engaged_only: bool = False) -> dict:
     """Sums over one mouse's score sessions: by context (teacher and program P(repeat), P(ignore), KL) and by
     one-step outcome (how far the side and engagement log-odds move, teacher against program). ``engaged_only``:
@@ -234,6 +312,8 @@ def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, deta
     out["choice_teacher"] = choice_log_lik(held, teacher)
     if detail:
         out["detail"] = diagnose(held, q, engaged_only=len(ref) == 1)
+        if len(ref) > 1:
+            out["detail"].update(update_maps(held, q))
     return out
 
 
