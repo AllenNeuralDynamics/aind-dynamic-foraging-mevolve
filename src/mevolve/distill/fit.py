@@ -36,8 +36,9 @@ def unbounded(prog: Program, p: dict) -> np.ndarray:
     return np.log(np.array(q) / (1 - np.array(q)))
 
 
-def predictions(prog: Program, p: dict, outcome):
-    """Log-probabilities at every level for sessions ``outcome`` (S, T; -1 padding steps as an ignore)."""
+def predictions(prog: Program, p: dict, outcome, branches: bool = True):
+    """Log-probabilities at every level for sessions ``outcome`` (S, T; -1 padding steps as an ignore); without
+    ``branches``, on the real path only."""
     def upd(z, o):
         return jnp.asarray(prog.update(z, CHOICE[o], REWARD[o], p), jnp.float64)
 
@@ -52,6 +53,8 @@ def predictions(prog: Program, p: dict, outcome):
     five = jnp.arange(5)
     fan = jax.vmap(upd, (None, 0))
     flat = z.reshape(-1, z.shape[-1])
+    if not branches:
+        return {"factual": jax.vmap(logp)(flat).reshape(*outcome.shape, 3)}, z
     z1 = jax.vmap(lambda a: fan(a, five))(flat)                                  # N,5,k
     z2 = jax.vmap(jax.vmap(lambda a: fan(a, five)))(z1)                          # N,5,5,k
     S, T = outcome.shape
@@ -71,15 +74,16 @@ def kl(target, logq):
     return jnp.sum(jnp.exp(target) * (target - logq), axis=-1)
 
 
-def level_sums(prog: Program, p: dict, d: dict) -> dict:
-    q, _ = predictions(prog, p, d["outcome"])
+def level_sums(prog: Program, p: dict, d: dict, branches: bool = True) -> dict:
+    q, _ = predictions(prog, p, d["outcome"], branches)
     w = weights(d["outcome"])
-    return {l: (jnp.sum(w[l] * kl(d[l], q[l])), jnp.sum(w[l])) for l in LEVELS}
+    return {l: (jnp.sum(w[l] * kl(d[l], q[l])), jnp.sum(w[l])) for l in q}
 
 
 def loss(prog: Program, u, d: dict, ref) -> jnp.ndarray:
-    s = level_sums(prog, bounded(prog, u), d)
-    return sum(s[l][0] / s[l][1] / ref[i] for i, l in enumerate(LEVELS)) / len(LEVELS)
+    """``ref`` holds the constant's KL per level: three levels, or only the first (the control search)."""
+    s = level_sums(prog, bounded(prog, u), d, branches=len(ref) > 1)
+    return sum(s[l][0] / s[l][1] / r for l, r in zip(LEVELS, ref)) / len(ref)
 
 
 @functools.lru_cache(maxsize=8)
@@ -104,6 +108,7 @@ def minimize(prog: Program, u0, d: dict, ref, maxiter: int) -> tuple[np.ndarray,
 
 def pooled_start(prog: Program, d: dict, ref, seed: int, n_screen: int = 32, maxiter: int = 120) -> tuple[list, float]:
     """The best of ``n_screen`` random parameter sets (uniform within the bounds), refined."""
+    ref, d = tuple(ref), {k: v for k, v in d.items() if k != "teacher"}
     rng = np.random.default_rng(seed)
     x = rng.uniform(0.03, 0.97, (n_screen, len(prog.params)))
     us = np.log(x / (1 - x))
@@ -155,9 +160,10 @@ BINS = {"last outcome": ("unrewarded", "rewarded", "ignored"),
         "trial": ("1-10", "11-50", "51-200", "201-400", "401+")}
 
 
-def diagnose(d: dict, q: dict) -> dict:
+def diagnose(d: dict, q: dict, engaged_only: bool = False) -> dict:
     """Sums over one mouse's score sessions: by context (teacher and program P(repeat), P(ignore), KL) and by
-    one-step outcome (how far the side and engagement log-odds move, teacher against program)."""
+    one-step outcome (how far the side and engagement log-odds move, teacher against program). ``engaged_only``:
+    the target is what the mouse did, so P(repeat) is taken on the trials it did not ignore."""
     ctx = {k: np.zeros((len(v), 7)) for k, v in BINS.items()}     # n, n_repeat, KL, P_rep teacher/program, P_ign t/p
     move = np.zeros((5, 12))     # per outcome: n, then sums for side (t, p, tt, pp, tp) and engagement (same)
     for s in range(d["outcome"].shape[0]):
@@ -175,7 +181,7 @@ def diagnose(d: dict, q: dict) -> dict:
             if o[i] < 4:
                 seen = o[i] // 2
         pt, pg = np.exp(t), np.exp(g)
-        has = last >= 0
+        has = (last >= 0) & ((o < 4) if engaged_only else True)
         idx = np.where(has, last, 0)
         rep_t = pt[np.arange(n), idx] / (pt[:, 0] + pt[:, 1])
         rep_g = pg[np.arange(n), idx] / (pg[:, 0] + pg[:, 1])
@@ -206,6 +212,9 @@ def choice_log_lik(d: dict, lp: np.ndarray) -> dict:
 
 def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, detail: bool = True) -> dict:
     """Fit on the mouse's fit sessions from each start, keep the lowest loss, score its score sessions."""
+    ref = tuple(ref)
+    teacher = np.asarray(d.get("teacher", d["factual"])[1], float)      # the teacher's own predictions, for its choice score
+    d = {k: v for k, v in d.items() if k != "teacher"}
     fit = {k: jnp.asarray(v[0]) for k, v in d.items() if k != "mouse"}
     held = {k: v[1] for k, v in d.items() if k != "mouse"}
     best = min((minimize(prog, np.array(u), fit, ref, maxiter) for u in starts), key=lambda r: r[1])
@@ -222,9 +231,9 @@ def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, deta
         out["levels"][l] = [float((w[l] * (np.exp(t) * (t - q[l])).sum(-1)).sum()), float(w[l].sum()),
                             float((w[l] * (np.exp(t) * (t - mean)).sum(-1)).sum())]     # KL sum, count, constant's KL sum
     out["choice"] = choice_log_lik(held, q["factual"])
-    out["choice_teacher"] = choice_log_lik(held, held["factual"].astype(float))
+    out["choice_teacher"] = choice_log_lik(held, teacher)
     if detail:
-        out["detail"] = diagnose(held, q)
+        out["detail"] = diagnose(held, q, engaged_only=len(ref) == 1)
     return out
 
 

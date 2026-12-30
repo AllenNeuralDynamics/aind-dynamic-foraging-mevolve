@@ -66,11 +66,11 @@ def _start(path: str, d: dict, ref: list, seed: int) -> list:
     return list(fit.pooled_start(_load(path), d, ref, seed))
 
 
-def _mouse(path: str, d: dict, starts: list, ref: list) -> dict:
+def _mouse(path: str, d: dict, starts: list, ref: list, maxiter: int = 80) -> dict:
     from mevolve.distill import fit
 
     t0 = time.time()
-    r = fit.fit_mouse(_load(path), d, starts, ref)
+    r = fit.fit_mouse(_load(path), d, starts, ref, maxiter)
     return {**r, "seconds": time.time() - t0}
 
 
@@ -88,13 +88,16 @@ def _worker_env():
 
 
 def run(program_path: Path, generation: Path, validation: Path, workers: int, shape: dict | None = None,
-        n_starts: int | None = None, keep: int = 2) -> dict:
-    """Records per mouse for both cohorts, and the pooled starts."""
+        n_starts: int | None = None, keep: int = 1, maxiter: int = 80) -> dict:
+    """Records per mouse for both cohorts, and the pooled starts. ``keep``: how many different pooled solutions each mouse
+    starts from (a second one changed no score on the pilot's best program)."""
     from mevolve.distill.payload import Payload
 
     path = str(Path(program_path).resolve())
     gen, val = Payload(generation), Payload(validation)
-    ref = [gen.meta["ref"][l] for l in LEVELS]
+    if gen.levels != val.levels:
+        raise ValueError(f"the two payloads score different levels: {gen.levels} and {val.levels}")
+    ref = [gen.meta["ref"][l] for l in gen.levels]
     pooled = gen.pooled(n_mice=16, per_mouse=2)
     t0 = time.time()
     with _worker_env(), mp.get_context("spawn").Pool(workers, initializer=_warm_imports) as pool:
@@ -108,20 +111,25 @@ def run(program_path: Path, generation: Path, validation: Path, workers: int, sh
                 chosen.append(u)
         t1 = time.time()
         jobs = [(c, m) for c, p in enumerate((gen, val)) for m in range(len(p.mice))]
-        results = [call(_mouse, (path, (gen, val)[c].mouse(m), chosen, ref)) for c, m in jobs]
+        results = [call(_mouse, (path, (gen, val)[c].mouse(m), chosen, ref, maxiter)) for c, m in jobs]
         records = [from_json(r.get()) for r in results]
     k = len(gen.mice)
-    return {"generation": records[:k], "validation": records[k:], "bounds": bounds, "pooled_losses": [s[1] for s in starts],
+    return {"generation": records[:k], "validation": records[k:], "bounds": bounds, "pooled_losses": [s[1] for s in starts], "levels": gen.levels,
             "n_chosen": len(chosen), "seconds": {"pooled": t1 - t0, "mice": time.time() - t1}}
 
 
-def explained(records: list[dict]) -> dict:
-    """1 - KL / constant's KL per level, pooled over mice by predictions, and their mean."""
+def explained(records: list[dict], levels: tuple = LEVELS) -> dict:
+    """1 - KL / constant's KL per level, pooled over mice by predictions, and the mean of ``levels``. When the target is
+    the mice's own choices (the control search), the factual level is divided by the teacher's own value, so that 1 is
+    the teacher's prediction of the mice."""
     out = {}
     for l in LEVELS:
         a = np.array([r["levels"][l] for r in records])
         out[l] = float(1 - a[:, 0].sum() / a[:, 2].sum())
-    out["mean"] = float(np.mean([out[l] for l in LEVELS]))
+    if levels == ("factual",):
+        const = sum(r["levels"]["factual"][2] for r in records)
+        out["factual"] /= float(1 + sum(r["choice_teacher"]["three"] for r in records) / const)
+    out["mean"] = float(np.mean([out[l] for l in levels]))
     return out
 
 
@@ -134,18 +142,21 @@ def choices(records: list[dict]) -> dict:
     return out
 
 
-def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None) -> str:
+def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, levels: tuple = LEVELS) -> str:
     """What Claude reads: the score by level, how each outcome moves the teacher and the program, where the
     predictions differ, and the fitted parameters. All details come from the generation mice."""
     from mevolve.distill.fit import BINS, OUTCOMES
 
-    lines = [f"Score {100 * val['mean']:.2f} on the validation mice (100 = the network's predictions exactly).",
+    control = levels == ("factual",)
+    lines = [f"Score {100 * val['mean']:.2f} on the validation mice (100 = as good as a large neural network).",
+             f"Generation mice: {100 * gen['mean']:.2f}."] if control else [
+             f"Score {100 * val['mean']:.2f} on the validation mice (100 = the network's predictions exactly).",
              f"Generation mice: {100 * gen['mean']:.2f}. By level: now {100 * gen['factual']:.1f}, after each possible outcome "
              f"{100 * gen['one_step']:.1f}, after each pair of outcomes {100 * gen['two_step']:.1f}.", "",
              "How one outcome moves the predictions (log-odds; network -> your program; r = agreement across trials).",
              "Side: toward the chosen side (for an ignored trial: away from indifference). Engagement: licking vs ignoring."]
     M = np.sum([np.array(r["detail"]["move"]) for r in records], axis=0)
-    for j, name in enumerate(OUTCOMES):
+    for j, name in enumerate(() if control else OUTCOMES):       # the control never sees the teacher's branches
         n, x, y, xx, yy, xy, e, f, ee, ff, ef, _ = M[j]
 
         def corr(a, b, aa, bb, ab):
@@ -155,7 +166,7 @@ def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None) -> 
                      f"{np.sqrt(max(xx / n - (x / n) ** 2, 0)):.2f} -> {np.sqrt(max(yy / n - (y / n) ** 2, 0)):.2f}); "
                      f"engagement {e / n:+.2f} -> {f / n:+.2f} (r {corr(e, f, ee, ff, ef):.2f})")
     lines += ["", "Predictions for the next trial by context: share of the total error, P(repeat last side) and P(ignore),",
-              "network -> your program:"]
+              "mice -> your program:" if control else "network -> your program:"]
     total = sum(np.array(r["detail"]["context"]["trial"])[:, 2].sum() for r in records)
     for name, labels in BINS.items():
         C = np.sum([np.array(r["detail"]["context"][name]) for r in records], axis=0)
@@ -181,7 +192,7 @@ def evaluate_program(program_path: Path, generation: Path, validation: Path, wor
     t0 = time.time()
     shape = check_source(Path(program_path).read_text(), max_params, max_latent)
     r = run(program_path, generation, validation, workers, shape)
-    val, gen = explained(r["validation"]), explained(r["generation"])
+    val, gen = (explained(r[c], r["levels"]) for c in ("validation", "generation"))
     slim = [{k: x[k] for k in ("mouse", "params", "fit_loss", "iterations", "levels", "choice", "choice_teacher", "seconds")}
             for x in r["validation"]]
     return {"combined_score": 100 * val["mean"],
@@ -191,4 +202,4 @@ def evaluate_program(program_path: Path, generation: Path, validation: Path, wor
                         "generation_choices": choices(r["generation"]), "pooled_losses": r["pooled_losses"],
                         "n_starts_used": r["n_chosen"], "seconds": time.time() - t0, "stage_seconds": r["seconds"],
                         "validation_mice": slim},
-            "text_feedback": feedback(val, gen, r["generation"], r["bounds"])}
+            "text_feedback": feedback(val, gen, r["generation"], r["bounds"], r["levels"])}

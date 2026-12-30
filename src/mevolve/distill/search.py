@@ -20,9 +20,12 @@ def eval_args(config: dict) -> dict:
 
 
 def task_message(config: dict) -> str:
+    from .payload import LEVELS
     from .prompt import task_message as text
 
-    return text(config["library_in_prompt"], config["max_params"], config["max_latent"], config["score_noise"])
+    levels = json.loads((Path(config["validation"]) / "meta.json").read_text()).get("levels", LEVELS)
+    return text(config["library_in_prompt"], config["max_params"], config["max_latent"], config["score_noise"],
+                control=len(levels) == 1)
 
 
 def seed_metrics(name: str, code: str, config: dict) -> dict:

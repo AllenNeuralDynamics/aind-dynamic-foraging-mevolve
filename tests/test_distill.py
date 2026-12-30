@@ -58,6 +58,22 @@ def test_fit_recovers_the_teacher_and_the_constant_scores_zero(targets):
     assert r["choice"]["n_three"] == S * T
 
 
+def test_the_control_scores_choices_only_and_never_shows_the_branches(targets, tmp_path):
+    """With --choices the target is what the mouse did, 100 is the teacher, and the feedback has no what-if table."""
+    from mevolve.distill import evaluate
+
+    build(targets.parent, ["m0", "m1"], tmp_path / "c", sessions=S, trials=T, choices=True)
+    pay, prog = Payload(tmp_path / "c"), program.load(PROGRAMS / "q_learning3.py")
+    ref = [pay.meta["ref"]["factual"]]
+    assert pay.levels == ("factual",)
+    u, _ = fit.pooled_start(prog, {k: np.asarray(a) for k, a in pay.pooled(2, 2).items()}, ref, seed=0)
+    recs = [fit.fit_mouse(prog, pay.mouse(m), [u], ref) for m in range(2)]
+    e = evaluate.explained(recs, pay.levels)
+    assert 0.6 < e["mean"] < 1.3        # near the teacher's own value: the teacher here is the generating program
+    text = evaluate.feedback(e, e, recs, {k: v for k, v in prog.params.items()}, pay.levels)
+    assert "mice -> your program" in text and "How one outcome" not in text
+
+
 def test_the_taken_branch_is_not_scored():
     w = fit.weights(np.array([[0, 4, -1]]))
     assert np.asarray(w["one_step"]).sum(-1).tolist() == [[4.0, 4.0, 0.0]]
@@ -77,11 +93,11 @@ def test_two_logits_are_rejected(tmp_path):
         program.check_shapes(program.load(tmp_path / "p.py"))
 
 
-def test_config_takes_payloads_not_a_freeze(tmp_path):
+def test_config_takes_payloads_not_a_freeze(targets, tmp_path):
     from mevolve.search.run import load_config
 
-    base = {"results_dir": str(tmp_path / "r"), "out_dir": str(tmp_path / "o"), "evaluator": "distill", "generation": "g",
-            "validation": "v", "workers": 1, "max_evaluation_jobs": 1, "seeds": []}
+    base = {"results_dir": str(tmp_path / "r"), "out_dir": str(tmp_path / "o"), "evaluator": "distill", "generation": str(targets),
+            "validation": str(targets), "workers": 1, "max_evaluation_jobs": 1, "seeds": []}
     (tmp_path / "c.json").write_text(json.dumps(base))
     config = load_config(tmp_path / "c.json")
     assert set(search.eval_args(config)) == {"generation", "validation", "workers", "max_params", "max_latent"}

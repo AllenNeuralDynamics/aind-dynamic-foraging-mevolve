@@ -85,8 +85,49 @@ mechanisms, but write your program in the 3-response interface above.
 """
 
 
-def task_message(with_library: bool, max_params: int, max_latent: int, noise: float) -> str:
+# The control search (the mice's own choices as the target): the same task, interface and program rules; only what
+# is copied, how it is scored and what the feedback says differ.
+CONTROL = (
+    (TASK[:TASK.index("# The task and the network")], """\
+You are improving a cognitive model of how mice behave in a dynamic foraging task. Each candidate is a short JAX \
+program with a few named latent variables. We fit its parameters to each mouse and score how well it predicts what the \
+mouse does next in sessions it was not fitted on. A large recurrent neural network predicts these mice better than \
+every published cognitive model we have tested, so there is room to improve. Change the program's mechanism so that it \
+predicts better, while it stays a model a neuroscientist can read and interpret.
+
+"""),
+    ("# The task and the network", "# The task"),
+    (TASK[TASK.index("The network never sees"):TASK.index("About one trial in eleven")], """\
+The program never sees any of that: it sees only the mouse's own sequence of left, right and ignored trials and their \
+rewards. """),
+    (TASK[TASK.index("fitted by gradient descent to the network's"):TASK.index("# A good program")], """\
+fitted by gradient descent to the mouse's responses in half of its sessions; so the program must be differentiable \
+almost everywhere, and bounds should hold plausible values without being needlessly wide. The score comes from the \
+mouse's other sessions: the likelihood of what the mouse did on each trial (left, right or ignore), on a scale where 0 is \
+a constant prediction and 100 is the neural network, pooled over the validation mice. Differences below about {noise} \
+may be noise.
+
+"""),
+    (TASK[TASK.index("For each program you see its score, the score by level"):TASK.index("# Your answer")], """\
+For each program you see its score, where in the session's recent history the mice and your program differ most, and \
+the fitted parameters. These details come from a separate group of mice, the generation mice. Read them as evidence \
+about the mice's mechanism.
+
+"""),
+    ("the hypothesis about the network's computation behind", "the cognitive hypothesis behind"),
+)
+
+
+def control_task() -> str:
+    text = TASK
+    for old, new in CONTROL:
+        assert text.count(old) == 1, old[:60]
+        text = text.replace(old, new)
+    return text
+
+
+def task_message(with_library: bool, max_params: int, max_latent: int, noise: float, control: bool = False) -> str:
     from mevolve.search.prompt import LIBRARY_HEADER as OLD, library
 
-    text = TASK.format(p=max_params, l=max_latent, noise=f"{noise:g}")
+    text = (control_task() if control else TASK).format(p=max_params, l=max_latent, noise=f"{noise:g}")
     return text + (library().replace(OLD, LIBRARY_HEADER) if with_library else "")
