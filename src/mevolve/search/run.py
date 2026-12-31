@@ -43,7 +43,7 @@ WANDB_ENTITY, WANDB_PROJECT = "NeuralDynamics", "dfbfm-mevolve"     # MEvolve AD
 DEFAULTS = {
     "results_dir": None, "out_dir": None, "freeze": None, "cohorts": None,
     "generation": None, "validation": None, "workers": 16, "max_em": 20, "n_draws": 2048,
-    "model": "claude-sonnet-5-5", "effort": "medium", "max_usd": 3.5, "max_tokens": 32000,
+    "model": "claude-sonnet-5-6", "effort": "medium", "max_usd": 3.5, "max_tokens": 32000,
     "n_proposals": 10, "seeds": ["Miller-RHG", "Lopez-DoubleTrace", "Lebedeva-PR", "Eckstein-BI"],
     "seed_cache": None, "library_in_prompt": True,
     "library_exclude": [],      # literature programs left out of the prompt (gate 4: the generating program)
