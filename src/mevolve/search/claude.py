@@ -33,6 +33,8 @@ import anthropic
 PRICES = {
     "claude-sonnet-5-5": (2.00, 10.00, 2.50, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 5.00, 0.20),
+    "claude-sonnet-5-6": (2.00, 10.00, 2.50, 0.10),
+    "claude-opus-5-6": (4.00, 20.00, 5.00, 0.20),
 }
 WRITE_1H = 2.0          # x input price, for cache writes with a 1-hour TTL
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
