@@ -179,6 +179,28 @@ def shape_lines(records: list[dict]) -> list[str]:
     return lines
 
 
+def pull_lines(records: list[dict]) -> list[str]:
+    """Two outcomes in a row: how much a second lick's reward still moves the side, by what the first lick was."""
+    from mevolve.distill.fit import STRENGTH_EDGES
+
+    lines = ["", "Two licks in a row. The pull of the second lick's reward: the side log-odds after a rewarded right lick minus those",
+             "after a rewarded left lick, by the first lick and by the strength of the preference after it (network -> your program,",
+             "each by its own preference):"]
+    share = []
+    for name in ("rewarded", "unrewarded"):
+        T = np.sum([np.array(r["detail"]["pull"][name]["table"]) for r in records], axis=0)     # who, with/against, bin, (n, sum)
+        for j, kind in enumerate(("with", "against")):
+            cells = "; ".join(f"{lab}: {a[1] / a[0]:.2f} -> {b[1] / b[0]:.2f}" for lab, a, b in zip(_labels(STRENGTH_EDGES), T[0, j], T[1, j]) if min(a[0], b[0]) > 300)
+            lines.append(f"  first lick {name}, {kind} the network's old preference: {cells}")
+        change = []
+        for who in (0, 1):
+            A, b, total, n = (sum(np.array(r["detail"]["pull"][name]["slope"][who][i]) for r in records) for i in range(4))
+            change.append(100 * np.linalg.solve(A + 1e-6 * np.eye(len(A)), b)[-1] / (total / n))
+        share.append(f"{change[0]:+.0f}% -> {change[1]:+.0f}% when it was {name}")
+    return lines + ["  At equal preference after it, a first lick that was fully surprising changes the pull of the next reward by",
+                    f"  {', '.join(share)}."]
+
+
 def session_lines(records: list[dict], who: str) -> list[str]:
     """How a mouse's sessions differ, and how much of that the program follows."""
     out = ["", "Sessions of the same mouse differ. Mean prediction in each mouse's lowest and highest third of sessions, ranked by",
@@ -301,7 +323,7 @@ def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, lev
         lines.append(f"  {name:17s} side {x / n:+.2f} -> {y / n:+.2f} (r {corr(x, y, xx, yy, xy):.2f}, SD "
                      f"{np.sqrt(max(xx / n - (x / n) ** 2, 0)):.2f} -> {np.sqrt(max(yy / n - (y / n) ** 2, 0)):.2f}); "
                      f"engagement {e / n:+.2f} -> {f / n:+.2f} (r {corr(e, f, ee, ff, ef):.2f})")
-    lines += [] if control else shape_lines(records)
+    lines += [] if control else shape_lines(records) + pull_lines(records)
     lines += ["", "Predictions for the next trial by context: share of the total error, P(repeat last side) and P(ignore),",
               "mice -> your program:" if control else "network -> your program:"]
     total = sum(np.array(r["detail"]["context"]["trial"])[:, 2].sum() for r in records)

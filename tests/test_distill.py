@@ -149,3 +149,25 @@ def test_without_hints_the_task_names_neither_mechanism():
     assert "overwrite a preference" in full and "adapts to each session" in full
     assert not any(w in bare for w in ("surpris", "overwrite", "adapts to each session", "behaves today"))
     assert "from one session of a mouse to the next" in bare and "The last table looks for" in bare
+
+
+@pytest.mark.parametrize("gain_falls", (False, True))
+def test_the_pull_of_the_next_reward_tells_a_lower_gain_from_a_weaker_memory(gain_falls):
+    """Both teachers end each first lick at the same preference; only a falling gain also weakens the second reward."""
+    rng = np.random.default_rng(0)
+    lp = lambda x: np.stack([-x / 2, x / 2, np.full_like(x, -3.0)], -1)          # noqa: E731
+    x = rng.normal(0, 2, (1, 4000))
+    pull = np.full((*x.shape, 5), 4.0)
+    if gain_falls:
+        surprise = 1 / (1 + np.exp(np.stack([-x, -x, x, x, 0 * x], -1)))
+        pull = pull * (1 - 0.25 * surprise)
+    after = rng.normal(0, 2, (*x.shape, 5))
+    two = np.repeat(after[..., None], 5, -1)
+    two[..., 1] -= pull / 2
+    two[..., 3] += pull / 2
+    d = {"outcome": np.zeros(x.shape, int), "factual": lp(x), "one_step": lp(after), "two_step": lp(two).reshape(*x.shape, 25, 3)}
+    from mevolve.distill import evaluate
+
+    text = "\n".join(evaluate.pull_lines([{"detail": {"pull": fit.pull_maps(d, d)}}]))
+    change = float(text.split("changes the pull of the next reward by")[1].split("%")[0])
+    assert (-32 < change < -24) if gain_falls else abs(change) < 1

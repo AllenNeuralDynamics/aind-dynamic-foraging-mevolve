@@ -168,6 +168,7 @@ BINS = {"last outcome": ("unrewarded", "rewarded", "ignored"),
 
 SIDE_EDGES = (-3, -1.5, 0, 1.5, 3)          # log-odds of the side the outcome chose, before the outcome
 STRENGTH_EDGES = (0.5, 1.5, 3)              # |side log-odds| before an ignored trial
+PULL_EDGES = np.array([0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0])      # finer, to hold the preference equal
 ENGAGE_EDGES = (0, 1.5, 3)                  # log-odds of licking against ignoring, before the outcome
 FEATURES = ("rewarded on the trial before", "a switch on the trial before", "rewards in the last 10 trials",
             "share of the last 20 licks on the chosen side", "same-side run length (log)", "losses in a row",
@@ -242,6 +243,33 @@ def update_maps(d: dict, q: dict) -> dict:
         add(maps["engagement, ignored"], np.searchsorted(ENGAGE_EDGES, engage(t0)), engage(t1[:, 4]) - engage(t0),
             engage(g1[:, 4]) - engage(g0))
     return {"map": {a: v.tolist() for a, v in maps.items()}, "miss": {a: [v[0].tolist(), v[1].tolist(), v[2], v[3]] for a, v in miss.items()}}
+
+
+def pull_maps(d: dict, q: dict) -> dict:
+    """The pull of a second lick's reward: the side log-odds after a rewarded right lick minus those after a rewarded
+    left lick, for both possible first licks of every trial. Per first lick (rewarded or not; with or against the
+    teacher's preference), by the strength of the preference after it, teacher and program each by its own (``table``:
+    n, sum of the pull); and per outcome of the first lick, normal equations of the change of the pull with the
+    surprise of the first lick at equal preference, over pairs of first licks on the same trial (``slope``)."""
+    o = d["outcome"]
+    real = o >= 0
+    x = side(d["factual"][real].astype(float))
+    s = 1 / (1 + np.exp(np.stack([-x, x], 1)))                    # surprise of a left and of a right lick
+    out = {}
+    for r, name in ((1, "rewarded"), (0, "unrewarded")):
+        out[name] = {"table": np.zeros((2, 2, len(STRENGTH_EDGES) + 1, 2)), "slope": []}
+        for who, v in enumerate((d, q)):
+            two = np.asarray(v["two_step"])[real].astype(float).reshape(-1, 5, 5, 3)
+            after = np.abs(side(np.asarray(v["one_step"])[real].astype(float))[:, [r, 2 + r]])
+            pull = (side(two[:, :, 3]) - side(two[:, :, 1]))[:, [r, 2 + r]]
+            b = np.searchsorted(STRENGTH_EDGES, after)
+            for j, pick in enumerate((s < 0.3, s > 0.7)):
+                np.add.at(out[name]["table"][who, j], b[pick], np.c_[np.ones(pick.sum()), pull[pick]])
+            hot = np.eye(len(PULL_EDGES) + 1)[np.searchsorted(PULL_EDGES, after)]
+            X = np.c_[(hot[:, 1] - hot[:, 0])[:, 1:], s[:, 1] - s[:, 0]]
+            out[name]["slope"].append([(X.T @ X).tolist(), (X.T @ (pull[:, 1] - pull[:, 0])).tolist(), float(pull.sum()), pull.size])
+        out[name]["table"] = out[name]["table"].tolist()
+    return out
 
 
 def diagnose(d: dict, q: dict, engaged_only: bool = False) -> dict:
@@ -365,6 +393,7 @@ def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, deta
         out["detail"]["error"] = error_rows(prog, held, q, np.asarray(z), engaged_only=len(ref) == 1)
         if len(ref) > 1:
             out["detail"].update(update_maps(held, q))
+            out["detail"]["pull"] = pull_maps(held, q)
     return out
 
 
