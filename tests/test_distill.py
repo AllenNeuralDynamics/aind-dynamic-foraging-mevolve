@@ -140,3 +140,12 @@ def test_error_rows_line_up_with_the_history(targets):
     assert R[1, 2 + at("reward rate, last ~3")] == pytest.approx(want, rel=1e-3)
     mice = fit.error_rows(prog, d, q, np.asarray(z), engaged_only=True)["rows"]
     assert [x[0] is None for x in mice] == (d["outcome"].reshape(-1)[::fit.ERROR_STRIDE] == 4).tolist()
+
+
+def test_without_hints_the_task_names_neither_mechanism():
+    from mevolve.distill.prompt import task_message
+
+    full, bare = (task_message(False, 18, 6, 0.1, hints=h) for h in (True, False))
+    assert "overwrite a preference" in full and "adapts to each session" in full
+    assert not any(w in bare for w in ("surpris", "overwrite", "adapts to each session", "behaves today"))
+    assert "from one session of a mouse to the next" in bare and "The last table looks for" in bare

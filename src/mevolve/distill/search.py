@@ -25,7 +25,7 @@ def task_message(config: dict) -> str:
 
     levels = json.loads((Path(config["validation"]) / "meta.json").read_text()).get("levels", LEVELS)
     return text(config["library_in_prompt"], config["max_params"], config["max_latent"], config["score_noise"],
-                control=len(levels) == 1)
+                control=len(levels) == 1, hints=config["hints"])
 
 
 def seed_metrics(name: str, code: str, config: dict) -> dict:

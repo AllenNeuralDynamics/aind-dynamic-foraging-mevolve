@@ -67,6 +67,7 @@ DEFAULTS = {
     "evaluator": "likelihood",  # or "distill" (studies 42): programs scored against a frozen GRU; generation and
                                 # validation are then payload directories (mevolve.distill.payload)
     "score_noise": 0.05,        # distill: the score difference the prompt calls noise
+    "hints": True,              # distill: False takes the two sentences that name a mechanism out of the prompt
     "mode": "search",   # or "simplify" (ADR 0006): rewrite seed_programs to lower Halstead effort above the floor
     "floor": None,      # simplify: the validation score (x100) a correct program must reach
     "seed_programs": [],    # simplify: program files, one island each (the first on island 0); replaces seeds

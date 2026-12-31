@@ -138,8 +138,18 @@ def control_task() -> str:
     return text
 
 
-def task_message(with_library: bool, max_params: int, max_latent: int, noise: float, control: bool = False) -> str:
+# Sentences of the task that name a mechanism. Without them, a program that has the mechanism found it from the feedback.
+HINTS = (" (for example, a surprising choice may overwrite a preference instead of adding to it)",
+         TASK[TASK.index("Parameters are fixed per mouse, but"):TASK.index("The last table looks for")])
+
+
+def task_message(with_library: bool, max_params: int, max_latent: int, noise: float, control: bool = False,
+                 hints: bool = True) -> str:
     from mevolve.search.prompt import LIBRARY_HEADER as OLD, library
 
-    text = (control_task() if control else TASK).format(p=max_params, l=max_latent, noise=f"{noise:g}")
+    text = control_task() if control else TASK
+    for hint in () if hints else HINTS:
+        assert text.count(hint) == 1, hint[:60]
+        text = text.replace(hint, "")
+    text = text.format(p=max_params, l=max_latent, noise=f"{noise:g}")
     return text + (library().replace(OLD, LIBRARY_HEADER) if with_library else "")
