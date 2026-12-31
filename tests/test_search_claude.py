@@ -11,7 +11,7 @@ import httpx  # noqa: E402
 
 from mevolve.search import claude  # noqa: E402
 
-MODEL = "claude-sonnet-5-5"
+MODEL = "claude-sonnet-5-6"
 
 
 def usage(inp=100, out=50, write=0, read=0):

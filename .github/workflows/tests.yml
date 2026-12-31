@@ -11,5 +11,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[test,search]"
+      - run: pip install -e ".[test,search]" "numpy<2.6"   # numpy 2.6 removed numpy._typing._array_like.NDArray, which aind-dynamic-foraging-models imports
       - run: pytest -m "not data"

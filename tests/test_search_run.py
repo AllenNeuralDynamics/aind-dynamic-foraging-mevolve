@@ -24,7 +24,7 @@ def test_job_variables_expand(tmp_path, monkeypatch):
     config = run.load_config(write(tmp_path, BASE))
     assert config["results_dir"] == "/scratch/fast/1/medium" and config["cohorts"] == "/v/c.json"
     assert config["wandb"]["group"] == "engine-smoke@20261103-010203"
-    assert config["model"] == "claude-sonnet-5-5" and config["n_proposals"] == 10
+    assert config["model"] == "claude-sonnet-5-6" and config["n_proposals"] == 10
 
 
 def test_unset_variable_and_unknown_key_fail(tmp_path, monkeypatch):
@@ -42,7 +42,7 @@ def test_pricing_snapshot_makes_the_claude_models_known(tmp_path):
 
     snapshot = load_run_pricing_snapshot(tmp_path)
     assert snapshot is not None
-    entry = snapshot.catalog.get_by_name("claude-sonnet-5-5")
+    entry = snapshot.catalog.get_by_name("claude-sonnet-5-6")
     assert entry.input_price == pytest.approx(2e-6) and entry.output_price == pytest.approx(1e-5)
 
 
@@ -152,7 +152,7 @@ def test_a_search_may_use_several_models_and_refuses_one_without_a_price(tmp_pat
     base = {**BASE, "results_dir": "/r", "out_dir": "/o", "cohorts": "/c", "wandb": None}
     both = ["claude-opus-5-6", "claude-sonnet-5-6"]
     assert run.models(run.load_config(write(tmp_path, {**base, "model": both}))) == both
-    assert run.models(run.load_config(write(tmp_path, base))) == ["claude-sonnet-5-5"]
+    assert run.models(run.load_config(write(tmp_path, base))) == ["claude-sonnet-5-6"]
     for bad in ("claude-opus-9", [*both, "claude-opus-9"], []):
         with pytest.raises(ValueError, match="price"):
             run.load_config(write(tmp_path, {**base, "model": bad}))
