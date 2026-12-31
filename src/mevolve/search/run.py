@@ -43,7 +43,8 @@ WANDB_ENTITY, WANDB_PROJECT = "NeuralDynamics", "dfbfm-mevolve"     # MEvolve AD
 DEFAULTS = {
     "results_dir": None, "out_dir": None, "freeze": None, "cohorts": None,
     "generation": None, "validation": None, "workers": 16, "max_em": 20, "n_draws": 2048,
-    "model": "claude-sonnet-5-5", "effort": "medium", "max_usd": 3.5, "max_tokens": 32000,
+    "model": "claude-sonnet-5-5",   # or a list: each proposal is written by one of them, drawn with equal chance
+    "effort": "medium", "max_usd": 3.5, "max_tokens": 32000,
     "n_proposals": 10, "seeds": ["Miller-RHG", "Lopez-DoubleTrace", "Lebedeva-PR", "Eckstein-BI"],
     "seed_cache": None, "library_in_prompt": True,
     "library_exclude": [],      # literature programs left out of the prompt (gate 4: the generating program)
@@ -129,6 +130,11 @@ def load_config(path: Path) -> dict:
     if config["stop_window"] is not None and not (isinstance(config["stop_window"], int) and not isinstance(
             config["stop_window"], bool) and config["stop_window"] >= 1 and config["stop_se"] >= 0):
         raise ValueError("stop_window must be a whole number >= 1 and stop_se >= 0")
+    from .claude import PRICES
+
+    unpriced = [m for m in models(config) if m not in PRICES]
+    if unpriced or not models(config):      # else every proposal would fail, one by one
+        raise ValueError(f"model needs Claude models with a price in claude.PRICES, not {unpriced or config['model']}")
     check_mode(config)
     if config["eval_launch"] not in ("local", "srun", "job"):
         raise ValueError(f"eval_launch is {config['eval_launch']!r}, not 'local', 'srun' or 'job'")
@@ -154,6 +160,11 @@ def load_config(path: Path) -> dict:
     elif config["eval_launch"] == "local" and config["max_evaluation_jobs"] * config["workers"] > cpus:
         raise ValueError("max_evaluation_jobs x workers exceeds this node's CPUs")
     return config
+
+
+def models(config: dict) -> list[str]:
+    """The Claude models that write the proposals: ``model`` is one name or a list."""
+    return [config["model"]] if isinstance(config["model"], str) else list(config["model"])
 
 
 def check_mode(config: dict) -> None:
@@ -298,7 +309,7 @@ def build_runner(config: dict, task_message: str, embedding_model: str | None = 
     wandb = config["wandb"] or {}
     evo = EvolutionConfig(
         task_sys_msg=task_message, num_generations=config["n_proposals"] + 1, language="python",
-        llm_models=[config["model"]], llm_dynamic_selection=None,
+        llm_models=models(config), llm_dynamic_selection=None,      # several models: one drawn at random per proposal
         llm_kwargs={"temperatures": [1.0], "max_tokens": config["max_tokens"]},
         meta_llm_models=None, novelty_llm_models=None,      # no novelty judge: embeddings are only observed
         embedding_model=embedding_model,

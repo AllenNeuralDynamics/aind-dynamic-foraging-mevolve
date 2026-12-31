@@ -146,3 +146,13 @@ def test_srun_slots_are_checked_against_the_allocation_not_the_first_node(tmp_pa
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "16")
     with pytest.raises(ValueError, match="a slot has 16"):
         run.load_config(write(tmp_path, cfg))
+
+
+def test_a_search_may_use_several_models_and_refuses_one_without_a_price(tmp_path):
+    base = {**BASE, "results_dir": "/r", "out_dir": "/o", "cohorts": "/c", "wandb": None}
+    both = ["claude-opus-5-6", "claude-sonnet-5-6"]
+    assert run.models(run.load_config(write(tmp_path, {**base, "model": both}))) == both
+    assert run.models(run.load_config(write(tmp_path, base))) == ["claude-sonnet-5-5"]
+    for bad in ("claude-opus-9", [*both, "claude-opus-9"], []):
+        with pytest.raises(ValueError, match="price"):
+            run.load_config(write(tmp_path, {**base, "model": bad}))
