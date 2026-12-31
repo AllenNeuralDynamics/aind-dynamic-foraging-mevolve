@@ -42,16 +42,14 @@ from pathlib import Path
 UPSTREAM = "https://api.anthropic.com"
 TAG_HEADER = "x-mevolve-tag"
 
-# Dollars per million tokens, from Anthropic's price list as cached on 2026-11-03 (the claude-api
-# skill). Cache writes: 1.25x input for the 5-minute cache, 2x for the 1-hour cache. Check before a
-# large run. One rate card per model: Haiku 5.5 is left out, since its prompts above 100K tokens
-# cost 5x.
-PRICES = {
-    "claude-opus-5-5": {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00,
-                        "cache_write_1h": 8.00},
-    "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50,
-                          "cache_write_1h": 4.00},
-}
+# Dollars per million tokens, from Anthropic's price list (platform.claude.com/docs/en/about-claude/
+# pricing), read 2026-12-30: the 5.6 models cost the same as the 5.5 ones. Cache writes: 1.25x input
+# for the 5-minute cache, 2x for the 1-hour cache. Check before a large run. One rate card per
+# model: Haiku 5.5 is left out, since its prompts above 100K tokens cost 5x.
+_OPUS = {"input": 4.00, "output": 20.00, "cache_read": 0.20, "cache_write": 5.00, "cache_write_1h": 8.00}
+_SONNET = {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.50, "cache_write_1h": 4.00}
+PRICES = {"claude-opus-5-6": _OPUS, "claude-opus-5-5": _OPUS,
+          "claude-sonnet-5-6": _SONNET, "claude-sonnet-5-5": _SONNET}
 GEO_FACTOR = {"global": 1.0, "us": 1.1}        # US-only inference costs 1.1x
 PATH = "/v1/messages"
 FREE_PATHS = ("/v1/messages/count_tokens",)   # allowed and never billed

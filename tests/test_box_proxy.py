@@ -172,6 +172,15 @@ def test_cost_counts_every_token_kind():
         p["input"] + p["output"] + p["cache_read"] + p["cache_write"])
 
 
+def test_prices_match_the_price_list():
+    """The rates of 2026-12-30 (dollars per million tokens): input, output, cache read, 5 min write."""
+    for model, rates in {"claude-opus-5-6": (4, 20, 0.20, 5), "claude-opus-5-5": (4, 20, 0.20, 5),
+                         "claude-sonnet-5-6": (2, 10, 0.10, 2.5), "claude-sonnet-5-5": (2, 10, 0.10, 2.5)}.items():
+        p = proxy.PRICES[model]
+        assert (p["input"], p["output"], p["cache_read"], p["cache_write"]) == rates, model
+        assert p["cache_write_1h"] == 2 * p["input"], model
+
+
 def test_ledger_stops_at_cap(tmp_path):
     ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0)
     ledger.settle(ledger.reserve({}, 0.6), {}, 0.6)
