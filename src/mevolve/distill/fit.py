@@ -287,6 +287,45 @@ def diagnose(d: dict, q: dict, engaged_only: bool = False) -> dict:
     return {"context": {k: v.tolist() for k, v in ctx.items()}, "move": move.tolist(), "sessions": np.array(sessions, float).tolist()}
 
 
+ERROR_STRIDE = 8                            # the errors of every eighth trial go into the feedback
+SPANS = (3, 10, 30, 100, 300)               # trials over which the history traces of the error rows fade
+TRACES = ("reward rate", "loss rate", "ignore rate", "right minus left licks", "right minus left rewards")
+
+
+def error_rows(prog: Program, d: dict, q: dict, z: np.ndarray, engaged_only: bool = False) -> dict:
+    """Every eighth trial of one mouse's score sessions: the error of P(right | lick) and P(ignore), target minus program,
+    and what may predict it: the program's log-odds and latent variables, traces of the history, the trial number.
+    ``lag``: per span, the sums that give the correlation of each error with itself that many trials later. With
+    ``engaged_only`` (the target is what the mouse did) the side error of an ignored trial is not defined: NaN."""
+    names = ["your side log-odds", "your licking log-odds", *(f"your {n}" for n in prog.latent_names),
+             *(f"{t}, last ~{k}" for k in SPANS for t in TRACES), "trial number"]
+    rows, lag = [], np.zeros((len(SPANS), 2, 4))
+    for s in range(d["outcome"].shape[0]):
+        n = int((d["outcome"][s] >= 0).sum())
+        if not n:
+            continue
+        o = d["outcome"][s, :n].astype(int)
+        t, g = d["factual"][s, :n].astype(float), q["factual"][s, :n].astype(float)
+        err = np.stack([1 / (1 + np.exp(-side(t))) - 1 / (1 + np.exp(-side(g))), np.exp(t[:, 2]) - np.exp(g[:, 2])], 1)
+        if engaged_only:
+            err[o == 4, 0] = np.nan
+        hot = np.eye(5)[o]
+        tr = np.zeros((n, len(SPANS), 5))
+        for j, k in enumerate(SPANS):
+            keep = np.exp(-1 / k)
+            for i in range(1, n):
+                tr[i, j] = keep * tr[i - 1, j] + (1 - keep) * hot[i - 1]
+            if n > k:
+                a, b = err[:-k], err[k:]
+                ok = ~np.isnan(a) & ~np.isnan(b)
+                lag[j] += np.stack([np.where(ok, v, 0).sum(0) for v in (a * b, a * a, b * b, np.ones_like(a))], 1)
+        l0, l1, r0, r1, ig = np.moveaxis(tr, -1, 0)
+        X = np.stack([l1 + r1, l0 + r0, ig, r0 + r1 - l0 - l1, r1 - l1], -1).reshape(n, -1)
+        rows.append(np.c_[err, side(g), engage(g), z[s, :n], X, np.arange(n)][::ERROR_STRIDE])
+    R = np.concatenate(rows)
+    return {"names": names, "rows": [[None if np.isnan(v) else float(f"{v:.4g}") for v in r] for r in R], "lag": lag.tolist()}
+
+
 def choice_log_lik(d: dict, lp: np.ndarray) -> dict:
     """The mouse's own choices on its score sessions: 3-way, and left/right on engaged trials."""
     o = np.asarray(d["outcome"]).astype(int)
@@ -308,7 +347,7 @@ def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, deta
         starts = [min((minimize(prog, np.array(u), fit, ref, min(TRIAL_RUN, maxiter)) for u in starts), key=lambda r: r[1])[0]]
     best = minimize(prog, np.array(starts[0]), fit, ref, maxiter)
     p = bounded(prog, jnp.asarray(best[0]))
-    q, _ = _predict(prog)(p, jnp.asarray(held["outcome"]))
+    q, z = _predict(prog)(p, jnp.asarray(held["outcome"]))
     q = {k: np.asarray(v) for k, v in q.items()}
     w = {k: np.asarray(v) for k, v in weights(jnp.asarray(held["outcome"])).items()}
     out = {"mouse": d["mouse"], "params": {k: float(v) for k, v in p.items()}, "fit_loss": best[1], "iterations": best[2],
@@ -323,6 +362,7 @@ def fit_mouse(prog: Program, d: dict, starts: list, ref, maxiter: int = 80, deta
     out["choice_teacher"] = choice_log_lik(held, teacher)
     if detail:
         out["detail"] = diagnose(held, q, engaged_only=len(ref) == 1)
+        out["detail"]["error"] = error_rows(prog, held, q, np.asarray(z), engaged_only=len(ref) == 1)
         if len(ref) > 1:
             out["detail"].update(update_maps(held, q))
     return out

@@ -74,7 +74,10 @@ latent variables in another way (for example, a surprising choice may overwrite 
 a low agreement (r), or a miss that history predicts, means the network's update depends on something yours ignores. \
 Parameters are fixed per mouse, but the network's activity adapts to each session as it goes on: it learns from the \
 session's own trials how the mouse behaves today. A low share followed means your program has no latent variable that \
-does this.
+does this. The last table looks for what predicts your remaining errors. An error that is still correlated with itself \
+after 100 trials needs a slow latent variable or a better use of one; errors that your own variables predict need \
+another readout or another interaction between them, not another variable; a pair of quantities with a pattern in its \
+table names the interaction.
 
 # Your answer
 
@@ -116,8 +119,11 @@ may be noise.
 """),
     (TASK[TASK.index("For each program you see its score, the score by level"):TASK.index("# Your answer")], """\
 For each program you see its score, where in the session's recent history the mice and your program differ most, how \
-much of the change from one session of a mouse to the next you follow, and the fitted parameters. These details come from a separate group of mice, the generation mice. Read them as evidence \
-about the mice's mechanism.
+much of the change from one session of a mouse to the next you follow, what predicts your remaining errors, and the fitted \
+parameters. These details come from a separate group of mice, the generation mice. Read them as evidence about the \
+mice's mechanism. An error that is still correlated with itself after 100 trials needs a slow latent variable or a better \
+use of one; errors that your own variables predict need another readout or another interaction between them, not another \
+variable; a pair of quantities with a pattern in its table names the interaction.
 
 """),
     ("the hypothesis about the network's computation behind", "the cognitive hypothesis behind"),

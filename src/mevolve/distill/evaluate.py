@@ -202,6 +202,82 @@ def session_lines(records: list[dict], who: str) -> list[str]:
     return out
 
 
+def _bins(x: np.ndarray, k: int) -> np.ndarray:
+    return np.unique(np.quantile(x, np.linspace(0, 1, k + 1))[1:-1]).searchsorted(x, side="right")
+
+
+def _by_mouse_r2(A: np.ndarray, y: np.ndarray, fold: np.ndarray) -> float:
+    """Share of ``y``'s mean square that a ridge regression on ``A`` predicts in mice it was not fitted on."""
+    A = np.c_[np.ones(len(A)), A]
+    rest = 0.0
+    for k in range(4):
+        a, b = fold != k, fold == k
+        w = np.linalg.solve(A[a].T @ A[a] + 1e-2 * a.sum() * np.eye(A.shape[1]), A[a].T @ y[a])
+        rest += float(((y[b] - A[b] @ w) ** 2).sum())
+    return max(0.0, 1 - rest / max(float((y ** 2).sum()), 1e-12))
+
+
+def error_lines(records: list[dict], who: str, n_pairs: int = 2) -> list[str]:
+    """What predicts the errors of the current predictions: how long they last, how much the program's own variables and
+    the history could remove, and the pairs of quantities whose combination predicts them best, as 3 x 3 tables."""
+    from mevolve.distill.fit import SPANS
+
+    E = [r["detail"]["error"] for r in records]
+    names = E[0]["names"]
+    R = np.concatenate([np.array(e["rows"], float) for e in E])
+    mouse = np.repeat(np.arange(len(E)), [len(e["rows"]) for e in E])
+    lag = np.sum([np.array(e["lag"]) for e in E], axis=0)
+    n_own = next(i for i, n in enumerate(names) if n.startswith("reward rate"))
+    out = ["", f"What predicts the errors of the current predictions ({who} minus your program):"]
+    for c, what in enumerate(("P(right, if it licks)", "P(ignore)")):
+        ok = ~np.isnan(R[:, c])
+        y, X, fold = R[ok, c], R[ok, 2:], mouse[ok] % 4
+        if len(y) < 2000 or y.std() < 1e-6:
+            continue
+        Z = np.clip((X - X.mean(0)) / (X.std(0) + 1e-9), -4, 4)
+
+        def squares(P):
+            return np.concatenate([P, *(P[:, i:i + 1] * P[:, i:] for i in range(P.shape[1]))], 1)
+        own, every = (_by_mouse_r2(squares(P), y, fold) for P in (Z[:, :n_own], Z))
+        r = lag[:, c, 0] / np.sqrt(np.maximum(lag[:, c, 1] * lag[:, c, 2], 1e-12))
+        out.append(f"{what}: SD of the error {y.std():.3f}; its correlation with itself " + ", ".join(
+            f"{a:.2f} after {k} trials" for a, k in zip(r, SPANS)) + ".")
+        out.append(f"  In new mice, a quadratic function of your own variables would remove {100 * own:.0f}% of the squared error; "
+                   f"with the history of the session as well, {100 * every:.0f}%.")
+        B = [_bins(x, 6) for x in X.T]
+        n_b = [int(b.max()) + 1 for b in B]
+
+        def table(i, j, a, b, y):
+            cell = a * (int(b.max()) + 1) + b
+            n = np.bincount(cell, minlength=(int(a.max()) + 1) * (int(b.max()) + 1))
+            return cell, n, np.bincount(cell, y, len(n)) / np.maximum(n, 1)
+        rest, used = y.copy(), set()
+        for _ in range(n_pairs):
+            best = (-1.0, 0, 1)
+            for i in range(len(B)):
+                for j in range(i + 1, len(B)):
+                    if (i, j) in used or n_b[i] < 2 or n_b[j] < 2:
+                        continue
+                    _, n, m = table(i, j, B[i], B[j], rest)
+                    gain = float((n * m * m).sum()) - rest.var() * len(n)       # less what chance gives this many cells
+                    best = max(best, (gain, i, j))
+            gain, i, j = best
+            if gain < 0.01 * float((y ** 2).sum()):
+                break
+            used.add((i, j))
+            three = [np.quantile(X[:, k], [0, 1 / 3, 2 / 3, 1]) for k in (i, j)]
+            a, b = (np.clip(q[1:-1].searchsorted(X[:, k], side="right"), 0, 2) for q, k in zip(three, (i, j)))
+            out.append(f"  {names[i]} (rows) with {names[j]} (columns): together they remove {100 * gain / float((y ** 2).sum()):.0f}%. Mean error:")
+            out.append("    " + " " * 20 + "".join(f"{f'{three[1][k]:.2g} to {three[1][k + 1]:.2g}':>18s}" for k in range(3)))
+            for k in range(3):
+                cells = [rest[(a == k) & (b == m)] for m in range(3)]
+                out.append(f"    {f'{three[0][k]:.2g} to {three[0][k + 1]:.2g}':>20s}" + "".join(
+                    f"{v.mean():+18.3f}" if len(v) > 100 else f"{'-':>18s}" for v in cells))
+            cell, _, m = table(i, j, B[i], B[j], rest)
+            rest = rest - m[cell]
+    return out if len(out) > 2 else []
+
+
 def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, levels: tuple = LEVELS) -> str:
     """What Claude reads: the score by level, how each outcome moves the teacher and the program, where the
     predictions differ, and the fitted parameters. All details come from the generation mice."""
@@ -236,6 +312,7 @@ def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, lev
                 lines.append(f"  {name} {lab:10s} {100 * n / C[:, 0].sum():4.0f}% of trials, {100 * k / total:4.0f}% of error; "
                              f"repeat {a / max(nr, 1):.3f} -> {b / max(nr, 1):.3f}; ignore {c / n:.3f} -> {d / n:.3f}")
     lines += session_lines(records, "mice" if control else "network")
+    lines += error_lines(records, "mice" if control else "network")
     lines += ["", "Fitted parameters across the generation mice (median [10th to 90th percentile]):"]
     for name, (lo, hi) in (bounds or {}).items():
         v = np.array([r["params"][name] for r in records])

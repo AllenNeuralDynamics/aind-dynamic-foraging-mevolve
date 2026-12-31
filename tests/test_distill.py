@@ -105,3 +105,38 @@ def test_config_takes_payloads_not_a_freeze(targets, tmp_path):
     (tmp_path / "c.json").write_text(json.dumps({**base, "freeze": "f"}))
     with pytest.raises(ValueError, match="payload"):
         load_config(tmp_path / "c.json")
+
+
+def test_the_feedback_finds_a_planted_interaction_and_stays_silent_about_noise():
+    """An error of P(ignore) that needs two quantities together; the side error is noise."""
+    from mevolve.distill import evaluate
+
+    rng = np.random.default_rng(0)
+    names = ["your side log-odds", "your licking log-odds", "your value", *(f"{t}, last ~{k}" for k in fit.SPANS for t in fit.TRACES), "trial number"]
+    records = []
+    for _ in range(8):
+        X = rng.normal(size=(600, len(names)))
+        a, b = X[:, names.index("reward rate, last ~3")], X[:, names.index("ignore rate, last ~100")]
+        err = np.c_[rng.normal(0, 0.05, 600), 0.05 * np.sign(a) * np.sign(b) + rng.normal(0, 0.05, 600)]
+        lag = np.ones((len(fit.SPANS), 2, 4)) * [0.5, 1, 1, 1]
+        records.append({"detail": {"error": {"names": names, "rows": np.c_[err, X].tolist(), "lag": lag.tolist()}}})
+    side, ignore = "\n".join(evaluate.error_lines(records, "network")).split("P(ignore):")
+    assert "reward rate, last ~3 (rows) with ignore rate, last ~100 (columns)" in ignore and ignore.count("(rows)") == 1
+    assert "(rows)" not in side and "0.50 after 100 trials" in side
+
+
+def test_error_rows_line_up_with_the_history(targets):
+    pay, prog = Payload(targets), program.load(PROGRAMS / "q_learning3.py")
+    d = {k: v[1] for k, v in pay.mouse(0).items() if k != "mouse"}
+    p = {k: (lo + hi) / 2 for k, (lo, hi) in prog.params.items()}
+    q, z = fit.predictions(prog, p, d["outcome"])
+    q = {k: np.asarray(v) for k, v in q.items()}
+    r = fit.error_rows(prog, d, q, np.asarray(z))
+    R, at = np.array(r["rows"], float), r["names"].index
+    assert R.shape == (S * T // fit.ERROR_STRIDE, 2 + len(r["names"])) and np.isfinite(R).all()
+    assert np.abs(R[0, 2 + at("reward rate, last ~3"):]).max() == 0          # nothing before the first trial
+    o = d["outcome"][0, :8].astype(int)
+    want = sum((1 - np.exp(-1 / 3)) * np.exp(-(7 - i) / 3) * (o[i] in (1, 3)) for i in range(8))
+    assert R[1, 2 + at("reward rate, last ~3")] == pytest.approx(want, rel=1e-3)
+    mice = fit.error_rows(prog, d, q, np.asarray(z), engaged_only=True)["rows"]
+    assert [x[0] is None for x in mice] == (d["outcome"].reshape(-1)[::fit.ERROR_STRIDE] == 4).tolist()
