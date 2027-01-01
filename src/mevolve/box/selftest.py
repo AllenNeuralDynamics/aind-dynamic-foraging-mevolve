@@ -304,9 +304,10 @@ def check_payload(root: Path, allowed: dict, forbidden, id_free=()) -> list[str]
     return problems
 
 
-# What the box may mount: its own binds, and what Apptainer mounts under --containall (seen on aind
-# nodes, 2026-12-14). Anything else (an inherited APPTAINER_BIND, a site bind) fails the run.
-BOX_MOUNTS = {"/", "/box/code", "/box/data", "/box/out", "/box/sock", "/tmp", "/proc", "/sys", "/dev",
+# What the box may mount: its own binds (/box/prev only in a run that continues an earlier one), and
+# what Apptainer mounts under --containall (seen on aind nodes, 2026-12-14). Anything else (an
+# inherited APPTAINER_BIND, a site bind) fails the run.
+BOX_MOUNTS = {"/", "/box/code", "/box/data", "/box/out", "/box/sock", "/box/prev", "/tmp", "/proc", "/sys", "/dev",
               "/etc/group", "/etc/passwd", "/etc/resolv.conf", "/etc/hosts", "/etc/hostname",
               "/etc/localtime"}
 BOX_MOUNT_PREFIXES = ("/dev/", "/proc/", "/sys/")

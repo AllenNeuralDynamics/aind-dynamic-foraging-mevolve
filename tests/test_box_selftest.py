@@ -332,3 +332,5 @@ def test_the_box_mounts_only_what_it_should():
     problems = selftest.check_mounts(_mountinfo(_MOUNTS + ["/leak"]))
     assert problems and "/leak" in problems[0]
     assert selftest.check_mounts(_mountinfo(_MOUNTS + ["/box/data/extra"]))   # nothing under the payload
+    assert selftest.check_mounts(_mountinfo(_MOUNTS + ["/box/prev"])) == []   # a continued run's results
+    assert selftest.check_mounts(_mountinfo(_MOUNTS + ["/box/prev/extra"]))
