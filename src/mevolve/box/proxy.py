@@ -14,6 +14,8 @@ into the box. The proxy:
   event) or whose usage it cannot price is billed at the upper bound;
 - admits a request only if spend, open reservations included, plus its bound stays within the
   dollar cap; a request that would fit once replies in flight settle waits for them;
+- stops the run after a few usage-limit refusals from the API in a row: the box would otherwise
+  fail through its work at many requests a second, which can hold a shared limit on;
 - logs, per request, the fields that decide cost and behaviour (max_tokens, temperature,
   thinking, effort, output format, field names, beta header) and the reply's stop reason;
 - has no idle timeout: a long streamed answer is not cut off.
@@ -59,6 +61,7 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024         # the Messages API's own request si
 MAX_HANDLERS = 64                             # open connections from the box; the rest get 503
 UPLOAD_TIMEOUT_S = 60                         # to send a request
 DOWNSTREAM_TIMEOUT_S = 300                    # a box that reads nothing this long has hung up
+USAGE_LIMIT_STOP_AFTER = 3                    # usage-limit refusals in a row that end the run
 
 # What may pass, rather than what may not: anything new to the API is refused until priced here.
 _FORWARD_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept")
@@ -79,6 +82,11 @@ _USAGE = {"input_tokens", "output_tokens", "cache_read_input_tokens", "cache_cre
           "cache_creation", "output_tokens_details", "service_tier", "inference_geo", "speed"}
 _COUNTS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 _SPLIT = {"ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"}
+
+
+def usage_limited(status: int, text: str) -> bool:
+    """Whether an API reply refuses for the account's usage limit (not a per-minute rate limit)."""
+    return status >= 400 and "usage limit" in text.lower()
 
 
 class CapRefused(Exception):
@@ -288,6 +296,8 @@ class Ledger:
             raise ValueError(f"the dollar cap must be a finite amount of 0 or more, not {cap_usd!r}")
         self._lock = threading.Condition()
         self._open: dict[str, float] = {}
+        self.limited_in_row = 0
+        self.stopped: str | None = None                   # why the run was stopped, if it was
         self.total = 0.0
         if self.path.exists():
             for line in self.path.read_text().splitlines():
@@ -324,6 +334,19 @@ class Ledger:
             self._write({"kind": "reserve", "id": rid, **row, "cost_usd": upper_usd})
             self._open[rid] = upper_usd
             return rid
+
+    def note_reply(self, status: int, text: str) -> None:
+        """Count usage-limit refusals in a row; after ``USAGE_LIMIT_STOP_AFTER`` of them, stop the
+        run (mark the stop file; later requests are refused here). A successful reply resets it."""
+        with self._lock:
+            if usage_limited(status, text):
+                self.limited_in_row += 1
+                if self.limited_in_row >= USAGE_LIMIT_STOP_AFTER and not self.stopped:
+                    self.stopped = f"{self.limited_in_row} usage-limit refusals from the API in a row"
+                    if self.stop_file:
+                        self.stop_file.touch()
+            elif status == 200:
+                self.limited_in_row = 0
 
     def settle(self, rid: str, row: dict, actual_usd: float) -> None:
         """Replace a reservation by the real charge, and wake requests waiting for room."""
@@ -492,6 +515,10 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
                     "stream": bool(body.get("stream")), "request": asked,
                     "fields": sorted(body), "beta": beta,
                     "version": self.headers.get("anthropic-version")}
+            if ledger.stopped:                # never call the API again once it refused for its limit
+                ledger.record({**base, "status": 429, "refused": f"run stopped: {ledger.stopped}",
+                               "cost_usd": 0.0})
+                return self._reply(429, {"error": f"run stopped: {ledger.stopped}"})
             rid = None
             if not free:
                 try:
@@ -609,6 +636,7 @@ def make_server(socket_path: str, *, key: str, ledger: Ledger, upstream: str = U
             else:
                 actual = cost_usd(model, usage)
             close(row, actual)
+            ledger.note_reply(resp.status, text)
 
     if os.path.exists(socket_path):
         os.unlink(socket_path)
@@ -625,7 +653,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--ledger", required=True, type=Path)
     ap.add_argument("--cap-usd", required=True, type=float)
     ap.add_argument("--upstream", default=UPSTREAM)
-    ap.add_argument("--stop-file", type=Path, help="marked when the cap is spent; the job then stops the box")
+    ap.add_argument("--stop-file", type=Path, help="marked when the cap is spent or the API keeps refusing for its usage "
+                    "limit; the job then stops the box")
     a = ap.parse_args(argv)
     key = a.key_file.read_text().strip()
     server = make_server(a.socket, key=key, ledger=Ledger(a.ledger, a.cap_usd, a.stop_file), upstream=a.upstream)

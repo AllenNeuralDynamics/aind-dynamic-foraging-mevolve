@@ -28,8 +28,9 @@ class _UnixConnection(http.client.HTTPConnection):
 class _Upstream:
     """A fake api.anthropic.com: records what it received and answers with canned usage."""
 
-    def __init__(self, stream=False):
+    def __init__(self, stream=False, replies=None):
         self.requests = []
+        self.replies = list(replies or [])    # (status, body) errors to answer first; None = normal
         upstream = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -37,6 +38,15 @@ class _Upstream:
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 upstream.requests.append({"path": self.path, "headers": dict(self.headers),
                                           "body": json.loads(body)})
+                if upstream.replies and (reply := upstream.replies.pop(0)) is not None:
+                    status, payload = reply
+                    out = json.dumps(payload).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(out)))
+                    self.end_headers()
+                    self.wfile.write(out)
+                    return
                 if stream:
                     events = [
                         ("message_start", {"type": "message_start", "message": {
@@ -80,9 +90,9 @@ class _Upstream:
 @pytest.fixture
 def box(tmp_path):
     """Start a proxy on a unix socket against a fake upstream; yield (call, upstream, ledger)."""
-    def start(stream=False, cap_usd=10.0):
-        upstream = _Upstream(stream=stream)
-        ledger = proxy.Ledger(tmp_path / "ledger.jsonl", cap_usd=cap_usd)
+    def start(stream=False, cap_usd=10.0, replies=None):
+        upstream = _Upstream(stream=stream, replies=replies)
+        ledger = proxy.Ledger(tmp_path / "ledger.jsonl", cap_usd=cap_usd, stop_file=tmp_path / "cap_reached")
         sock = str(tmp_path / "api.sock")
         server = proxy.make_server(sock, key=KEY, ledger=ledger, upstream=upstream.url)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -869,3 +879,35 @@ def test_errors_from_the_http_server_itself_are_on_record(box, raw):
         threading.Event().wait(0.05)
     row = json.loads(ledger.path.read_text().splitlines()[-1])
     assert row["status"] in (400, 501) and row["cost_usd"] == 0.0
+
+
+# -- the API's usage limit ----------------------------------------------------------------------
+
+_LIMIT = (400, {"type": "error", "error": {"type": "invalid_request_error", "message":
+          "You have reached your specified workspace API usage limits. You will regain access on "
+          "2027-01-01 at 00:00 UTC."}})
+
+
+def test_repeated_usage_limit_refusals_stop_the_run(box):
+    call, upstream, ledger = box(replies=[_LIMIT] * 10)
+    statuses = [call("POST", "/v1/messages", _message())[0] for _ in range(5)]
+    assert statuses == [400, 400, 400, 429, 429]
+    assert len(upstream.requests) == proxy.USAGE_LIMIT_STOP_AFTER   # nothing more reaches the API
+    assert ledger.stop_file.exists()
+    row = json.loads(ledger.path.read_text().splitlines()[-1])
+    assert row["status"] == 429 and "usage-limit" in row["refused"] and row["cost_usd"] == 0.0
+
+
+def test_a_success_resets_the_usage_limit_count(box):
+    call, upstream, ledger = box(replies=[_LIMIT, _LIMIT, None, _LIMIT, _LIMIT])
+    statuses = [call("POST", "/v1/messages", _message())[0] for _ in range(5)]
+    assert statuses == [400, 400, 200, 400, 400]
+    assert ledger.stopped is None and not ledger.stop_file.exists()
+
+
+def test_rate_limits_do_not_stop_the_run(tmp_path):
+    ledger = proxy.Ledger(tmp_path / "l.jsonl", cap_usd=1.0)
+    for _ in range(10):
+        ledger.note_reply(429, json.dumps({"type": "error", "error": {"type": "rate_limit_error",
+                          "message": "Number of request tokens has exceeded your per-minute rate limit"}}))
+    assert ledger.stopped is None

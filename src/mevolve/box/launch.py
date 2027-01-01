@@ -239,11 +239,12 @@ def seal(payload: Path) -> None:
 
 
 def watch_cap(stop: Path) -> str:
-    """Bash that stops the box once the proxy marks the cap spent. AutoDiscovery would otherwise
-    retry its refused requests until the Slurm time limit, holding the node."""
+    """Bash that stops the box once the proxy marks the run stopped (the cap is spent, or the API
+    keeps refusing for its usage limit). AutoDiscovery would otherwise retry its refused requests
+    until the Slurm time limit, holding the node."""
     return f"""while kill -0 $BOX 2>/dev/null; do
   if [ -e {shlex.quote(str(stop))} ]; then
-    echo "[box] dollar cap reached: stopping the program" >&2
+    echo "[box] the proxy stopped the run (dollar cap reached, or the API's usage limit): stopping the program" >&2
     kill -TERM $BOX 2>/dev/null || true
     for _ in $(seq 20); do kill -0 $BOX 2>/dev/null || break; sleep 1; done
     kill -KILL $BOX 2>/dev/null || true
