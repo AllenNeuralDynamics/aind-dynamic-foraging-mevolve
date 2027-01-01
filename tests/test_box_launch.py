@@ -561,3 +561,85 @@ def test_the_job_stops_the_program_at_the_cap(tmp_path):
     stop.touch()
     proc.wait(timeout=30)
     assert time.monotonic() - threading_start < 30
+
+
+# -- continuing an earlier run ------------------------------------------------------------------
+
+def _earlier_run(tmp_path, cfg, files=None):
+    """A box run launched with ``cfg``, with results left in out/results."""
+    run = tmp_path / "earlier"
+    (run / "host").mkdir(parents=True)
+    (run / "host" / "launch.json").write_text(json.dumps(launch.record(cfg)))
+    res = run / "out" / "results"
+    (res / "report").mkdir(parents=True)
+    files = files or {"mcts_node_1_0.json": '{"id": "node_1_0"}', "llm_usage_events.jsonl": "{}\n",
+                      "mcts_nodes.csv": "id\nnode_1_0\n"}
+    for name, text in files.items():
+        (res / name).write_text(text)
+    return res
+
+
+def _launch(tmp_path, monkeypatch, cfg):
+    real = launch.subprocess.run
+    monkeypatch.setattr(launch.subprocess, "run",
+                        lambda args, **kw: real(["echo", "123"] if args[0] == "sbatch" else args, **kw))
+    (tmp_path / "run.json").write_text(json.dumps(cfg))
+    return launch.main([str(tmp_path / "run.json")])
+
+
+def test_a_continued_run_carries_over_only_json_files(tmp_path, monkeypatch):
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True}
+    cfg["continue_from"] = str(_earlier_run(tmp_path, cfg))
+    assert _launch(tmp_path, monkeypatch, cfg) == 0
+    host = tmp_path / "run" / "host"
+    assert sorted(p.name for p in (host / "continue_from").iterdir()) == \
+        ["mcts_node_1_0.json"]                                      # no folder, table or log
+    assert set(json.loads((host / "launch.json").read_text())["continue_files"]) == {"mcts_node_1_0.json"}
+    script = (host / "box.sbatch").read_text()
+    assert '--bind "$STAGE/prev":/box/prev:ro' in script and '--prev "$STAGE/prev"' in script
+    assert f"{host / 'continue_from'}:/box" not in script             # a checked copy, never the original
+
+
+def test_a_run_without_continue_from_binds_no_earlier_results(tmp_path):
+    script = launch.sbatch_script(_config(tmp_path, _payload(tmp_path)))
+    assert "/box/prev" not in script and "--prev" not in script
+
+
+def test_continuing_a_run_that_saw_other_mice_is_refused(tmp_path, monkeypatch):
+    d = _payload(tmp_path)
+    earlier = _earlier_run(tmp_path, {**_config(tmp_path, d), "tiers": _tiers(tmp_path)})
+    cfg = {**_config(tmp_path, d), "untiered": True, "continue_from": str(earlier)}
+    with pytest.raises(ValueError, match="other mice"):
+        _launch(tmp_path, monkeypatch, cfg)
+    assert not (tmp_path / "run" / "host" / "claim.json").exists()    # refused before claiming
+
+
+def test_continuing_from_outside_a_box_run_is_refused(tmp_path, monkeypatch):
+    folder = tmp_path / "somewhere"
+    folder.mkdir()
+    (folder / "mcts_node_1_0.json").write_text("{}")
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True, "continue_from": str(folder)}
+    with pytest.raises(ValueError, match="not inside an earlier box run"):
+        _launch(tmp_path, monkeypatch, cfg)
+
+
+def test_carried_over_files_naming_a_held_out_mouse_are_refused(tmp_path, monkeypatch):
+    cfg = {**_config(tmp_path, _payload(tmp_path)), "untiered": True}
+    cfg["continue_from"] = str(_earlier_run(tmp_path, cfg, {"node_1_0.json": '{"note": "mouse 999"}'}))
+    with pytest.raises(ValueError, match="999"):
+        _launch(tmp_path, monkeypatch, cfg)
+
+
+def test_recheck_refuses_carried_over_files_changed_after_submission(tmp_path, monkeypatch):
+    d = _payload(tmp_path)
+    cfg = {**_config(tmp_path, d), "untiered": True}
+    cfg["continue_from"] = str(_earlier_run(tmp_path, cfg))
+    assert _launch(tmp_path, monkeypatch, cfg) == 0
+    host = tmp_path / "run" / "host"
+    rec = json.loads((host / "launch.json").read_text())
+    launch.recheck(rec, d, prev=host / "continue_from")                # unchanged: passes
+    with pytest.raises(ValueError, match="--prev"):
+        launch.recheck(rec, d)                                          # the job must check its copy
+    (host / "continue_from" / "mcts_node_1_0.json").write_text('{"id": "other"}')
+    with pytest.raises(ValueError, match="changed after submission"):
+        launch.recheck(rec, d, prev=host / "continue_from")

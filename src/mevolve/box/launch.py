@@ -12,6 +12,13 @@ payload against its manifest and the tier file, then writes an sbatch script tha
    directory bound in;
 4. inside, ``inbox.sh`` starts the relay, runs the self-test, and only then the program.
 
+A run may continue an earlier box run (``continue_from``: that run's results folder). The launcher
+accepts it only if the earlier run's box saw the same mice (the same tiers, or the same untiered
+payload), copies its top-level ``.json`` files into ``host/continue_from``, scans
+them like a payload, and records their digests; the job re-checks a node-local copy and binds it
+read-only at ``/box/prev``. Passing that folder to the program (e.g. ``--continue_from_dir``) is
+the run config's job.
+
 The run directory has two parts: ``out/`` is bound into the box (read-write); ``host/`` is not, and
 holds what the box must not be able to change: the ledger (and so the dollar cap), the proxy log,
 ``launch.json`` and the sbatch script. The key never enters the script, the box or the Slurm log.
@@ -27,8 +34,10 @@ import json
 import math
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -39,6 +48,8 @@ except ImportError:                     # run as a script in the job
     import selftest
 
 CODE = Path(__file__).resolve().parent
+PREV = "/box/prev"                      # an earlier run's results, read-only, for a run that continues it
+PREV_SUFFIXES = (".json",)              # what is carried over: no folders, links, tables or logs
 BOX_ENV = {
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8765",
     "ANTHROPIC_API_KEY": "box-no-key",
@@ -202,6 +213,52 @@ def check_fresh_out(run_dir) -> None:
         raise ValueError(f"{out} is not empty: use a new run_dir")
 
 
+def continue_files(cfg: dict) -> dict[str, str]:
+    """The files a continuing run carries over, by name, with their digests. ``continue_from`` must
+    be a folder inside an earlier box run's ``out/`` whose box saw the same mice as this run, and
+    the files must hold no held-out mouse IDs."""
+    src = Path(cfg["continue_from"]).resolve()
+    if not src.is_dir():
+        raise ValueError(f"continue_from is not a folder: {src}")
+    earlier = next((a.parent for a in src.parents if a.name == "out"
+                    and (a.parent / "host" / "launch.json").is_file()), None)
+    if earlier is None:
+        raise ValueError(f"continue_from is not inside an earlier box run's out/: {src}")
+    prior = json.loads((earlier / "host" / "launch.json").read_text())
+    if "tiers" in cfg or "tiers" in prior["config"]:
+        same = prior["config"].get("tiers") == cfg.get("tiers")
+    else:
+        same = prior["payload_manifest_sha256"] == _sha256(Path(cfg["payload"]) / "manifest.json")
+    if not same:
+        raise ValueError(f"continue_from comes from a run whose box saw other mice: {earlier}")
+    files = {p.name: _sha256(p) for p in sorted(src.iterdir())
+             if p.is_file() and not p.is_symlink() and p.suffix in PREV_SUFFIXES}
+    if not files:
+        raise ValueError(f"continue_from holds no .json files: {src}")
+    with tempfile.TemporaryDirectory() as tmp:
+        for name in files:
+            shutil.copyfile(src / name, Path(tmp) / name)
+        _scan_prev(Path(tmp), Path(cfg["payload"]) / "box_lists.json")
+    return files
+
+
+def _scan_prev(prev: Path, lists: Path) -> None:
+    """Refuse carried-over files that name a held-out mouse."""
+    allowed, forbidden = selftest.load_lists(lists)
+    if problems := selftest.check_payload(prev, allowed, forbidden):
+        raise ValueError(f"continue_from scan: {problems[:5]}{' ...' if len(problems) > 5 else ''}")
+
+
+def stage_continue(cfg: dict, files: dict[str, str]) -> None:
+    """Copy the carried-over files into ``host/continue_from``, as checked at submission."""
+    src, dst = Path(cfg["continue_from"]).resolve(), Path(cfg["run_dir"]) / "host" / "continue_from"
+    dst.mkdir()
+    for name, digest in files.items():
+        shutil.copyfile(src / name, dst / name)
+        if _sha256(dst / name) != digest:
+            raise ValueError(f"continue_from file changed while it was copied: {name}")
+
+
 def record(cfg: dict) -> dict:
     """What the launcher checked at submission, written to ``host/launch.json``. The job re-checks
     its copies of the payload and the image against it (``recheck``) before the box starts."""
@@ -217,8 +274,9 @@ def record(cfg: dict) -> dict:
             "payload_manifest_sha256": _sha256(payload / "manifest.json")}
 
 
-def recheck(rec: dict, payload: Path, image: Path | None = None) -> None:
-    """Refuse a payload copy, or an image copy, that differs from what was checked at submission."""
+def recheck(rec: dict, payload: Path, image: Path | None = None, prev: Path | None = None) -> None:
+    """Refuse a payload copy, an image copy or a carried-over copy (``prev``) that differs from what
+    was checked at submission."""
     check_fresh_out(rec["config"]["run_dir"])
     if image is not None and _sha256(Path(image)) != rec["image_sha256"]:
         raise ValueError("the image changed after submission")
@@ -231,6 +289,14 @@ def recheck(rec: dict, payload: Path, image: Path | None = None) -> None:
     allowed, forbidden = selftest.load_lists(lists)
     if problems := selftest.check_payload(payload, allowed, forbidden, selftest.load_id_free(lists)):
         raise ValueError(f"payload scan: {problems[:5]}{' ...' if len(problems) > 5 else ''}")
+    if "continue_files" in rec:
+        if prev is None:
+            raise ValueError("this run continues an earlier one: the job must check its copy (--prev)")
+        present = {p.name for p in Path(prev).iterdir()}
+        if present != set(rec["continue_files"]) or any(
+                _sha256(Path(prev) / n) != d for n, d in rec["continue_files"].items()):
+            raise ValueError("the carried-over files changed after submission")
+        _scan_prev(Path(prev), lists)
 
 
 def seal(payload: Path) -> None:
@@ -266,6 +332,11 @@ def sbatch_script(cfg: dict) -> str:
     env_flag = ",".join(f"{k}={v}" for k, v in env.items())
     program = " ".join(shlex.quote(str(a)) for a in cfg["program"])
     q = shlex.quote
+    cont = bool(cfg.get("continue_from"))
+    prev_copy = (f'mkdir "$STAGE/prev"\ncp --no-preserve=mode,ownership {q(str(host / "continue_from"))}/* '
+                 f'"$STAGE/prev"/\nchmod -R u+rwX,go-rwx "$STAGE/prev"\n') if cont else ""
+    prev_check = ' --prev "$STAGE/prev"' if cont else ""
+    prev_bind = f'  --bind "$STAGE/prev":{PREV}:ro \\\n' if cont else ""
     return f"""#!/bin/bash
 #SBATCH --job-name=box-{cfg['name']}
 #SBATCH --partition={s['partition']}
@@ -284,8 +355,8 @@ cp -rL --no-preserve=mode,ownership {q(str(cfg['payload']))} "$STAGE/payload"
 chmod -R u+rwX,go-rwx "$STAGE/payload"
 # The image too: the box runs a node-local copy whose digest is the one recorded at submission.
 cp --no-preserve=mode,ownership {q(str(cfg['image']))} "$STAGE/image.sif"
-{q(py)} {q(str(CODE / 'launch.py'))} --recheck {q(str(host / 'launch.json'))} --payload "$STAGE/payload" \\
-  --image "$STAGE/image.sif"
+{prev_copy}{q(py)} {q(str(CODE / 'launch.py'))} --recheck {q(str(host / 'launch.json'))} --payload "$STAGE/payload" \\
+  --image "$STAGE/image.sif"{prev_check}
 {q(py)} {q(str(CODE / 'proxy.py'))} --socket "$SOCK/api.sock" --key-file {q(str(cfg['key_file']))} \\
   --ledger {q(str(host / 'ledger.jsonl'))} --cap-usd {float(cfg['cap_usd'])} \\
   --stop-file {q(str(host / 'cap_reached'))} > {q(str(host / 'proxy.log'))} 2>&1 &
@@ -300,7 +371,7 @@ apptainer exec --containall --no-mount home,tmp,bind-paths --net --network none 
   --bind "$SOCK":/box/sock \\
   --bind {q(str(CODE))}:/box/code:ro \\
   --bind "$STAGE/payload":/box/data:ro \\
-  --bind {q(str(out))}:/box/out \\
+{prev_bind}  --bind {q(str(out))}:/box/out \\
   --bind "$STAGE/tmp":/tmp \\
   --env {q(env_flag)} \\
   "$STAGE/image.sif" \\
@@ -318,9 +389,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--recheck", type=Path, help="inside the job: a launch.json to re-check against")
     ap.add_argument("--payload", type=Path, help="with --recheck: the payload copy to check")
     ap.add_argument("--image", type=Path, help="with --recheck: the image copy to check")
+    ap.add_argument("--prev", type=Path, help="with --recheck: the copy of the carried-over files")
     a = ap.parse_args(argv)
     if a.recheck:
-        recheck(json.loads(a.recheck.read_text()), a.payload, a.image)
+        recheck(json.loads(a.recheck.read_text()), a.payload, a.image, a.prev)
         seal(a.payload)
         print(f"[launch] payload copy re-checked and scanned: {a.payload}", flush=True)
         return 0
@@ -338,7 +410,11 @@ def main(argv: list[str] | None = None) -> int:
     manifest = verify_payload(Path(cfg["payload"]))
     if "tiers" in cfg:
         check_tiers(Path(cfg["payload"]), cfg["tiers"])
-    rec = json.dumps({**record(cfg), "payload_files": len(manifest["files"])}, indent=1)
+    extra = {"payload_files": len(manifest["files"])}
+    if cfg.get("continue_from"):
+        cfg["continue_from"] = str(Path(cfg["continue_from"]).resolve())
+        extra["continue_files"] = continue_files(cfg)
+    rec = json.dumps({**record(cfg), **extra}, indent=1)
     if a.dry_run:                         # print only: a preview writes nothing a job could read
         print(rec)
         print(sbatch_script(cfg))
@@ -347,6 +423,8 @@ def main(argv: list[str] | None = None) -> int:
     host = Path(cfg["run_dir"]) / "host"
     for d in (host, Path(cfg["run_dir"]) / "out"):
         d.mkdir(parents=True, exist_ok=True)
+    if cfg.get("continue_from"):
+        stage_continue(cfg, json.loads(rec)["continue_files"])
     (host / "launch.json").write_text(rec)
     script = host / "box.sbatch"
     script.write_text(sbatch_script(cfg))
