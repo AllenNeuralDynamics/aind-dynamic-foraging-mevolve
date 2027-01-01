@@ -350,7 +350,7 @@ def build_runner(config: dict, task_message: str, embedding_model: str | None = 
     db = DatabaseConfig(num_islands=1 + len(island_seeds(config)), archive_size=config["archive_size"],
                         migration_interval=config["migration_interval"], migration_rate=config["migration_rate"])
     rule = stop_rule(config)
-    runner_class = ShinkaEvolveRunner if rule is None else stopping_runner(ShinkaEvolveRunner)
+    runner_class = halting_runner(ShinkaEvolveRunner if rule is None else stopping_runner(ShinkaEvolveRunner))
     if config["mode"] == "simplify":
         runner_class = simplify_runner(runner_class)
     runner = runner_class(evo, job, db, max_evaluation_jobs=config["max_evaluation_jobs"],
@@ -402,6 +402,30 @@ def stopping_runner(base):
             return self._stopped is not None
 
     return StoppingRunner
+
+
+def halting_runner(base):
+    """Shinka's runner that stops proposing once Claude refuses the key (#96: a usage limit, bad credentials).
+    Like the stopping rule, the money committed then reads as the dollar cap: running evaluations finish,
+    then the run ends. ``halted.json`` records the refusal, so the run is not mistaken for a plateau."""
+    from . import claude
+
+    class HaltingRunner(base):
+        _halt_recorded = False
+
+        def _get_committed_cost(self) -> float:
+            cost = super()._get_committed_cost()
+            reason = claude.halted()
+            if reason is None:
+                return cost
+            if not self._halt_recorded:
+                self._halt_recorded = True
+                (Path(self.results_dir) / "halted.json").write_text(
+                    json.dumps({"reason": reason, "at": time.time()}, indent=1) + "\n")
+                print(f"Claude refused the key ({reason}); running work finishes, no new proposals", flush=True)
+            return max(cost, self.evo_config.max_api_costs)
+
+    return HaltingRunner
 
 
 def simplify_runner(base):
@@ -474,6 +498,8 @@ def summarize(config: dict, started: float) -> dict:
         "cache_write_tokens": sum(c.get("cache_creation_input_tokens", 0) for c in calls),
         "stop_rule": json.loads((results_dir / "stop_rule.json").read_text())
                      if (results_dir / "stop_rule.json").exists() else None,
+        "halted": json.loads((results_dir / "halted.json").read_text())
+                  if (results_dir / "halted.json").exists() else None,
         "islands": {i: {"programs": len(p), "seeds": [x["seed"] for x in p if x["seed"]],
                         "best": max((x["score"] for x in p if x["correct"]), default=None)}
                     for i, p in sorted(islands.items())},

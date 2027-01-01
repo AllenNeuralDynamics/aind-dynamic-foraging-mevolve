@@ -156,3 +156,23 @@ def test_a_search_may_use_several_models_and_refuses_one_without_a_price(tmp_pat
     for bad in ("claude-opus-9", [*both, "claude-opus-9"], []):
         with pytest.raises(ValueError, match="price"):
             run.load_config(write(tmp_path, {**base, "model": bad}))
+
+
+def test_a_refused_key_stops_new_proposals_and_says_why(tmp_path, monkeypatch):
+    """#96: once Claude refuses the key, the committed cost reads as the cap, and halted.json records why."""
+    import types
+
+    from mevolve.search import claude
+
+    class Base:
+        results_dir = str(tmp_path)
+        evo_config = types.SimpleNamespace(max_api_costs=40.0)
+
+        def _get_committed_cost(self):
+            return 3.0
+
+    runner = run.halting_runner(Base)()
+    assert runner._get_committed_cost() == 3.0 and not (tmp_path / "halted.json").exists()
+    monkeypatch.setattr(claude, "_halted", "BadRequestError: workspace API usage limits")
+    assert runner._get_committed_cost() == 40.0
+    assert "usage limits" in json.loads((tmp_path / "halted.json").read_text())["reason"]
