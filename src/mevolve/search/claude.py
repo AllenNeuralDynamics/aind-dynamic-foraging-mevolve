@@ -38,6 +38,8 @@ PRICES = {
 }
 WRITE_1H = 2.0          # x input price, for cache writes with a 1-hour TTL
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# a refusal of the key itself, not of one request (#96): every later call would be refused too
+ACCOUNT_REFUSALS = ("AuthenticationError", "PermissionDeniedError", "usage limit", "credit balance")
 NOT_RETRYABLE = (anthropic.BadRequestError, anthropic.AuthenticationError, anthropic.PermissionDeniedError,
                  anthropic.NotFoundError, anthropic.UnprocessableEntityError)
 
@@ -59,7 +61,19 @@ class Settings:
 
 
 _settings: Settings | None = None
+_halted: str | None = None      # the first refusal of the key in this process (#96)
 _sleep = asyncio.sleep          # replaced in tests
+
+
+def refused_by_account(text: str) -> bool:
+    """Whether an error text (a ledger entry, or Shinka's failure reason) is a refusal of the key: bad or
+    blocked credentials, or a workspace usage or credit limit."""
+    return any(marker in text for marker in ACCOUNT_REFUSALS)
+
+
+def halted() -> str | None:
+    """The first refusal of the key in this run, or None. After it, the shim makes no more calls."""
+    return _halted
 
 
 def backoff(error: anthropic.APIError, attempt: int) -> float:
@@ -118,6 +132,7 @@ async def query_anthropic_async(client, model, msg, system_msg, msg_history, out
                                 model_posteriors=None, **kwargs):
     """Drop-in for ``shinka.llm.query.query_anthropic_async``; Shinka's sampled ``kwargs``
     (temperature, thinking budget, max_tokens) are ignored."""
+    global _halted
     from shinka.llm.providers.anthropic import split_content_blocks
     from shinka.llm.providers.errors import NonRetryableLLMError
     from shinka.llm.providers.result import QueryResult
@@ -129,6 +144,8 @@ async def query_anthropic_async(client, model, msg, system_msg, msg_history, out
         raise NonRetryableLLMError("structured output is not used by MEvolve")
     if model not in PRICES:
         raise NonRetryableLLMError(f"no price for {model}; add it to mevolve.search.claude.PRICES")
+    if _halted is not None:     # the key is refused: do not ask again (the runner stops proposing, #96)
+        raise NonRetryableLLMError(f"calls stopped after a refusal of the key: {_halted}")
     messages = list(msg_history) + [{"role": "user", "content": [{"type": "text", "text": msg}]}]
     client = client.with_options(max_retries=0)     # retries happen below, where the ledger sees them
     for attempt in range(s.retries + 1):
@@ -144,8 +161,11 @@ async def query_anthropic_async(client, model, msg, system_msg, msg_history, out
                 response = await stream.get_final_message()
             break
         except NOT_RETRYABLE as e:
-            _record(s.ledger, {"time": t0, "model": model, "effort": s.effort, "error": f"{type(e).__name__}: {e}",
-                               "retryable": False, "cost": 0.0})
+            error = f"{type(e).__name__}: {e}"
+            account = refused_by_account(error)
+            _halted = _halted or (error if account else None)
+            _record(s.ledger, {"time": t0, "model": model, "effort": s.effort, "error": error,
+                               "retryable": False, "account_refused": account, "cost": 0.0})
             raise NonRetryableLLMError(f"{type(e).__name__}: {e}") from e
         except anthropic.APIError as e:     # rate limits, timeouts, 5xx: retried here, each one in the ledger
             _record(s.ledger, {"time": t0, "model": model, "effort": s.effort, "error": f"{type(e).__name__}: {e}",
@@ -186,9 +206,9 @@ def _sync_query_refused(*args, **kwargs):
 def install(settings: Settings) -> None:
     """Route Shinka's Anthropic calls through this module. Shinka looks the function up at call
     time, so replacing the module attribute is enough."""
-    global _settings
+    global _settings, _halted
     import shinka.llm.query as shinka_query
 
-    _settings = settings
+    _settings, _halted = settings, None
     shinka_query.query_anthropic_async = query_anthropic_async
     shinka_query.query_anthropic = _sync_query_refused

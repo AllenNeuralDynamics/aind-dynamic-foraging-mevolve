@@ -203,3 +203,30 @@ def test_the_thinking_summary_reaches_shinka(tmp_path):
     result = run(client, settings(tmp_path))
     assert result.thought == "The parent's reward rate collapsed, so add forgetting."
     assert result.content == "<NAME>x</NAME> code"          # the summary never enters the proposal
+
+
+def test_a_refused_key_stops_every_later_call(tmp_path):
+    """#96: a workspace usage limit refuses the key, not the request; the shim then makes no more calls."""
+    from shinka.llm.providers.errors import NonRetryableLLMError
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    limit = anthropic.BadRequestError("You have reached your specified workspace API usage limits.",
+                                      response=httpx.Response(400, request=request), body=None)
+    client = FakeClient(limit, message())
+    with pytest.raises(NonRetryableLLMError):
+        run(client, settings(tmp_path))
+    assert claude.halted() and json.loads((tmp_path / "ledger.jsonl").read_text())["account_refused"]
+    with pytest.raises(NonRetryableLLMError, match="refusal of the key"):
+        asyncio.run(claude.query_anthropic_async(client, MODEL, "again", "TASK\nformat", [], None))
+    assert len(client.calls) == 1               # the second proposal never reached the API
+    claude.install(settings(tmp_path))          # a new run (a resume) starts unhalted
+    assert claude.halted() is None
+
+
+def test_an_ordinary_400_does_not_halt(tmp_path):
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    error = anthropic.BadRequestError("temperature is not supported", response=httpx.Response(400, request=request),
+                                      body=None)
+    from shinka.llm.providers.errors import NonRetryableLLMError
+    with pytest.raises(NonRetryableLLMError):
+        run(FakeClient(error), settings(tmp_path))
+    assert claude.halted() is None

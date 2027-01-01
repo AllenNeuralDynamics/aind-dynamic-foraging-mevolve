@@ -1,6 +1,9 @@
 """The search's stopping rule (#63): stop when ``window`` proposals finish without the best validation
 score rising more than ``se`` above the anchor.
 
+A proposal Claude never answered because the key was refused (a usage limit, bad credentials: #96) is
+not counted: it says nothing about the search, and a resumed run must not stop on it.
+
 The anchor starts at the best score of generation 0 (the template and the seeds). Proposals are taken
 in the order they finished, each generation once: a program of generation > 0 (scored or not), or a
 proposal that left no program (``attempt_log``, ``failed_proposal``). A proposal scoring strictly above
@@ -14,6 +17,8 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+
+from .claude import refused_by_account
 
 
 def plateau(anchor: float, finished: list[float | None], se: float, window: int) -> dict:
@@ -43,7 +48,8 @@ def from_database(db_path: Path, se: float, window: int) -> dict:
         start = con.execute("SELECT MAX(combined_score) FROM programs WHERE generation = 0 AND correct").fetchone()[0]
         rows = con.execute("SELECT generation, timestamp, CASE WHEN correct THEN combined_score END "
                            "FROM programs WHERE generation > 0").fetchall()
-        failed = con.execute("SELECT generation, created_at FROM attempt_log WHERE status = 'failed' "
+        failed = con.execute("SELECT generation, created_at, COALESCE(json_extract(details, '$.failure_reason'), '') "
+                             "FROM attempt_log WHERE status = 'failed' "
                              "AND json_extract(details, '$.node_kind') = 'failed_proposal'").fetchall()
     finally:
         con.close()
@@ -52,7 +58,8 @@ def from_database(db_path: Path, se: float, window: int) -> dict:
     first: dict[int, tuple[float, float | None]] = {}       # a generation counts once, at its first row
     for g, t, s in sorted(rows, key=lambda r: r[1]):
         first.setdefault(g, (t, s))
-    for g, t in sorted(failed, key=lambda r: r[1]):        # or at its first failure, if it left no program
-        first.setdefault(g, (t, None))
+    for g, t, reason in sorted(failed, key=lambda r: r[1]):     # or at its first failure, if it left no program
+        if not refused_by_account(reason):
+            first.setdefault(g, (t, None))
     events = list(first.values())
     return plateau(float(start), [s for _, s in sorted(events, key=lambda e: e[0])], se, window)
