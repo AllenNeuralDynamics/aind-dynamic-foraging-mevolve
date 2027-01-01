@@ -29,8 +29,9 @@ def test_every_finished_proposal_counts_and_the_rule_is_met_at_the_window():
     assert state["met"] and state["since_rise"] == 4 and state["proposals"] == 5
 
 
-def make_db(path, gen0, programs, failed):
-    """gen0: scores of generation 0; programs: (generation, finished_at, score or None); failed: (generation, at)."""
+def make_db(path, gen0, programs, failed, refused=()):
+    """gen0: scores of generation 0; programs: (generation, finished_at, score or None); failed: (generation, at);
+    refused: (generation, at) proposals Claude never answered because the key was refused (#96)."""
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE programs (generation INTEGER, timestamp REAL, combined_score REAL, correct INTEGER)")
     con.execute("CREATE TABLE attempt_log (generation INTEGER, status TEXT, details TEXT, created_at REAL)")
@@ -39,6 +40,9 @@ def make_db(path, gen0, programs, failed):
                     [(g, t, s if s is not None else 0.0, int(s is not None)) for g, t, s in programs])
     con.executemany("INSERT INTO attempt_log VALUES (?, 'failed', ?, ?)",
                     [(g, json.dumps({"node_kind": "failed_proposal"}), t) for g, t in failed])
+    reason = "BadRequestError: Error code: 400 - You have reached your specified workspace API usage limits."
+    con.executemany("INSERT INTO attempt_log VALUES (?, 'failed', ?, ?)",
+                    [(g, json.dumps({"node_kind": "failed_proposal", "failure_reason": reason}), t) for g, t in refused])
     con.execute("INSERT INTO attempt_log VALUES (9, 'failed', ?, 1)", (json.dumps({"node_kind": "other"}),))
     con.commit()
     con.close()
@@ -135,3 +139,11 @@ def test_a_run_the_dollar_cap_ended_is_not_put_down_to_the_rule(tmp_path, monkey
     runner = run.stopping_runner(Base)()
     runner.stop_rule = (tmp_path, SE, 3)
     assert runner._get_committed_cost() == 450.0 and not (tmp_path / "stop_rule.json").exists()
+
+
+def test_proposals_refused_for_the_key_do_not_count(tmp_path):
+    """#96: 150 refusals in six minutes are not a plateau, and a resumed run must not stop on them."""
+    db = tmp_path / "programs.sqlite"
+    make_db(db, [72.0], [(1, 1, 71.0)], [(2, 2)], refused=[(g, 10 + g) for g in range(3, 200)])
+    state = stopping.from_database(db, SE, 3)
+    assert state["proposals"] == 2 and not state["met"]
