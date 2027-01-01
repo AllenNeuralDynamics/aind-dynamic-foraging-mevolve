@@ -23,9 +23,9 @@ def task_message(config: dict) -> str:
     from .payload import LEVELS
     from .prompt import task_message as text
 
-    levels = json.loads((Path(config["validation"]) / "meta.json").read_text()).get("levels", LEVELS)
+    meta = json.loads((Path(config["validation"]) / "meta.json").read_text())
     return text(config["library_in_prompt"], config["max_params"], config["max_latent"], config["score_noise"],
-                control=len(levels) == 1, hints=config["hints"])
+                control=len(meta.get("levels", LEVELS)) == 1, hints=config["hints"], blind=meta.get("blind", False))
 
 
 def seed_metrics(name: str, code: str, config: dict) -> dict:

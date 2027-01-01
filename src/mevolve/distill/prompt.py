@@ -140,17 +140,40 @@ def control_task() -> str:
     return text
 
 
+# The blind search: as the control, but no network is named, and nothing says what a comparison with one had shown.
+BLIND = (
+    (" A large recurrent neural network predicts these mice better than every published cognitive model we have tested, so "
+     "there is room to improve.", ""),
+    ("where 0 is a constant prediction and 100 is the neural network,", "where 0 is a constant prediction and 100 is every response "
+     "foreseen, which no model can reach,"),
+    ("differ most, how much of the change from one session of a mouse to the next you follow, what predicts your remaining "
+     "errors, and the fitted parameters.", "differ most, and the fitted parameters."),
+    (" An error that is still correlated with itself after 100 trials needs a slow latent variable or a better use of one; errors "
+     "that your own variables predict need another readout or another interaction between them, not another variable; a pair of "
+     "quantities with a pattern in its table names the interaction.", ""),
+    (", and prefer changing how a latent variable is updated to adding another weighted trace", ""),
+)
+
+
+def blind_task() -> str:
+    text = control_task()
+    for old, new in BLIND:
+        assert text.count(old) == 1, old[:60]
+        text = text.replace(old, new)
+    return text
+
+
 # Sentences of the task that name a mechanism. Without them, a program that has the mechanism found it from the feedback.
 HINTS = (" (for example, a surprising choice may overwrite a preference instead of adding to it)",
          TASK[TASK.index("Parameters are fixed per mouse, but"):TASK.index("The last table looks for")])
 
 
 def task_message(with_library: bool, max_params: int, max_latent: int, noise: float, control: bool = False,
-                 hints: bool = True) -> str:
+                 hints: bool = True, blind: bool = False) -> str:
     from mevolve.search.prompt import LIBRARY_HEADER as OLD, library
 
-    text = control_task() if control else TASK
-    for hint in () if hints else HINTS:
+    text = blind_task() if blind else control_task() if control else TASK
+    for hint in () if hints or control else HINTS:          # the control's text has neither sentence
         assert text.count(hint) == 1, hint[:60]
         text = text.replace(hint, "")
     text = text.format(p=max_params, l=max_latent, noise=f"{noise:g}")

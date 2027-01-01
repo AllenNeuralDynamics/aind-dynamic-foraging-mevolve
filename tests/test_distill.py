@@ -74,6 +74,39 @@ def test_the_control_scores_choices_only_and_never_shows_the_branches(targets, t
     assert "mice -> your program" in text and "How one outcome" not in text
 
 
+def test_a_blind_search_holds_nothing_of_the_teacher(targets, tmp_path):
+    """No teacher in the payload, the metrics, the feedback or the task; the score is the share of the constant's loss removed."""
+    from mevolve.distill import evaluate
+    from mevolve.distill.prompt import task_message
+
+    with pytest.raises(ValueError, match="own choices"):
+        build(targets.parent, ["m0"], tmp_path / "x", sessions=S, trials=T, blind=True)
+    for c, mice in (("g", ["m0", "m1"]), ("v", ["m1", "m0"])):
+        build(targets.parent, mice, tmp_path / c, sessions=S, trials=T, choices=True, blind=True)
+        pay = Payload(tmp_path / c)
+        assert pay.blind and "teacher" not in pay.arrays and not pay.arrays["one_step"].any() and not pay.arrays["two_step"].any()
+    prog = program.load(PROGRAMS / "q_learning3.py")
+    ref = [pay.meta["ref"]["factual"]]
+    u, _ = fit.pooled_start(prog, {k: np.asarray(a) for k, a in pay.pooled(2, 2).items()}, ref, seed=0)
+    recs = [fit.fit_mouse(prog, pay.mouse(m), [u], ref) for m in range(2)]
+    e = evaluate.explained(recs, pay.levels)
+    assert set(e) == {"factual", "mean"}
+    assert e["mean"] == pytest.approx(1 - sum(r["levels"]["factual"][0] for r in recs) / sum(r["levels"]["factual"][2] for r in recs))
+    text = evaluate.feedback(e, e, recs, {k: v for k, v in prog.params.items()}, pay.levels, blind=True)
+    assert "mice -> your program" in text
+    task = task_message(True, 18, 6, 0.08, control=True, hints=False, blind=True).replace("no files or network", "")
+    for word in ("network", "GRU", "teacher", "Sessions of the same mouse", "What predicts the errors", "after 100 trials", "one session of a mouse", "weighted trace"):
+        assert word not in text and word not in task, word
+
+
+def test_claude_sees_only_the_scored_levels(targets, tmp_path):
+    from mevolve.distill import evaluate
+
+    build(targets.parent, ["m0", "m1"], tmp_path / "c", sessions=S, trials=T, choices=True)
+    m = evaluate.evaluate_program(PROGRAMS / "q_learning3.py", tmp_path / "c", tmp_path / "c", 2, 14, 6)
+    assert [k for k in m["public"] if k.startswith("validation_")] == ["validation_score", "validation_factual"]
+
+
 def test_the_taken_branch_is_not_scored():
     w = fit.weights(np.array([[0, 4, -1]]))
     assert np.asarray(w["one_step"]).sum(-1).tolist() == [[4.0, 4.0, 0.0]]

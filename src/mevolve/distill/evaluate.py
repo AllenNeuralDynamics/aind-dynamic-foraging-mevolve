@@ -98,6 +98,8 @@ def run(program_path: Path, generation: Path, validation: Path, workers: int, sh
     gen, val = Payload(generation), Payload(validation)
     if gen.levels != val.levels:
         raise ValueError(f"the two payloads score different levels: {gen.levels} and {val.levels}")
+    if gen.blind != val.blind:
+        raise ValueError("one payload is blind to the teacher and the other is not")
     ref = [gen.meta["ref"][l] for l in gen.levels]
     pooled = gen.pooled(n_mice=16, per_mouse=2)
     t0 = time.time()
@@ -115,18 +117,19 @@ def run(program_path: Path, generation: Path, validation: Path, workers: int, sh
         results = [call(_mouse, (path, (gen, val)[c].mouse(m), chosen, ref, maxiter)) for c, m in jobs]
         records = [from_json(r.get()) for r in results]
     k = len(gen.mice)
-    return {"generation": records[:k], "validation": records[k:], "bounds": bounds, "pooled_losses": [s[1] for s in starts], "levels": gen.levels,
+    return {"generation": records[:k], "validation": records[k:], "bounds": bounds, "pooled_losses": [s[1] for s in starts], "levels": gen.levels, "blind": gen.blind,
             "n_chosen": len(chosen), "seconds": {"pooled": t1 - t0, "mice": time.time() - t1}}
 
 
 def explained(records: list[dict], levels: tuple = LEVELS) -> dict:
     """1 - KL / constant's KL per level, pooled over mice by predictions, and the mean of ``levels``. When the target is
     the mice's own choices (the control search), the factual level is divided by the teacher's own value, so that 1 is
-    the teacher's prediction of the mice."""
+    the teacher's prediction of the mice; a blind payload has no teacher, and 1 is then every response foreseen."""
     out = {}
     for l in LEVELS:
         a = np.array([r["levels"][l] for r in records])
-        out[l] = float(1 - a[:, 0].sum() / a[:, 2].sum())
+        if a[:, 2].sum() > 0:           # a blind payload has no branches
+            out[l] = float(1 - a[:, 0].sum() / a[:, 2].sum())
     if levels == ("factual",):
         const = sum(r["levels"]["factual"][2] for r in records)
         out["factual"] /= float(1 + sum(r["choice_teacher"]["three"] for r in records) / const)
@@ -300,13 +303,15 @@ def error_lines(records: list[dict], who: str, n_pairs: int = 2) -> list[str]:
     return out if len(out) > 2 else []
 
 
-def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, levels: tuple = LEVELS) -> str:
+def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, levels: tuple = LEVELS, blind: bool = False) -> str:
     """What Claude reads: the score by level, how each outcome moves the teacher and the program, where the
-    predictions differ, and the fitted parameters. All details come from the generation mice."""
+    predictions differ, and the fitted parameters. All details come from the generation mice. ``blind``: no network is
+    named, and the tables that a comparison with one had suggested (sessions, lasting errors) are left out."""
     from mevolve.distill.fit import BINS, OUTCOMES
 
     control = levels == ("factual",)
-    lines = [f"Score {100 * val['mean']:.2f} on the validation mice (100 = as good as a large neural network).",
+    top = "0 = a constant prediction, 100 = every response foreseen" if blind else "100 = as good as a large neural network"
+    lines = [f"Score {100 * val['mean']:.2f} on the validation mice ({top}).",
              f"Generation mice: {100 * gen['mean']:.2f}."] if control else [
              f"Score {100 * val['mean']:.2f} on the validation mice (100 = the network's predictions exactly).",
              f"Generation mice: {100 * gen['mean']:.2f}. By level: now {100 * gen['factual']:.1f}, after each possible outcome "
@@ -333,8 +338,9 @@ def feedback(val: dict, gen: dict, records: list[dict], bounds: dict | None, lev
             if n > 200:
                 lines.append(f"  {name} {lab:10s} {100 * n / C[:, 0].sum():4.0f}% of trials, {100 * k / total:4.0f}% of error; "
                              f"repeat {a / max(nr, 1):.3f} -> {b / max(nr, 1):.3f}; ignore {c / n:.3f} -> {d / n:.3f}")
-    lines += session_lines(records, "mice" if control else "network")
-    lines += error_lines(records, "mice" if control else "network")
+    if not blind:
+        lines += session_lines(records, "mice" if control else "network")
+        lines += error_lines(records, "mice" if control else "network")
     lines += ["", "Fitted parameters across the generation mice (median [10th to 90th percentile]):"]
     for name, (lo, hi) in (bounds or {}).items():
         v = np.array([r["params"][name] for r in records])
@@ -358,9 +364,9 @@ def evaluate_program(program_path: Path, generation: Path, validation: Path, wor
             for x in r["validation"]]
     return {"combined_score": 100 * val["mean"],
             "public": {"validation_score": round(100 * val["mean"], 3), "generation_score": round(100 * gen["mean"], 3),
-                       **{f"validation_{l}": round(100 * val[l], 2) for l in LEVELS}, **shape},
+                       **{f"validation_{l}": round(100 * val[l], 2) for l in r["levels"]}, **shape},      # Claude sees these: only what is scored
             "private": {"validation": val, "generation": gen, "validation_choices": choices(r["validation"]),
                         "generation_choices": choices(r["generation"]), "pooled_losses": r["pooled_losses"],
                         "n_starts_used": r["n_chosen"], "seconds": time.time() - t0, "stage_seconds": r["seconds"],
                         "validation_mice": slim},
-            "text_feedback": feedback(val, gen, r["generation"], r["bounds"], r["levels"])}
+            "text_feedback": feedback(val, gen, r["generation"], r["bounds"], r["levels"], r["blind"])}

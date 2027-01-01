@@ -4,6 +4,8 @@
 
 With ``--choices`` the factual targets are the mouse's own choices instead of the teacher's probabilities, and the
 branches are left out of the score (``levels`` in ``meta.json``): the control search, scored like a likelihood.
+With ``--blind`` as well, nothing of the teacher is written (``blind`` in ``meta.json``): the prompt and the feedback
+then name no network and leave out what a comparison with one had taught us.
 
 Per mouse, up to ``--sessions`` fit sessions and as many score sessions, spread evenly over its training,
 each cut at ``--trials`` trials (ignored trials included). Arrays: ``outcome`` (M, 2, S, T; -1 = padding),
@@ -37,7 +39,7 @@ def own_choices(outcome: np.ndarray) -> np.ndarray:
     return np.where(np.arange(3) == response[..., None], 0.0, CERTAIN).astype(np.float32)
 
 
-def build(targets: Path, mice: list[str], out: Path, sessions: int, trials: int, choices: bool = False) -> dict:
+def build(targets: Path, mice: list[str], out: Path, sessions: int, trials: int, choices: bool = False, blind: bool = False) -> dict:
     M = len(mice)
     A = {"outcome": np.full((M, 2, sessions, trials), -1, np.int8),
          **{l: np.zeros((M, 2, sessions, trials, *WIDTH[l]), np.float32) for l in LEVELS}}
@@ -56,9 +58,15 @@ def build(targets: Path, mice: list[str], out: Path, sessions: int, trials: int,
                 for k, a in arrays.items():
                     A[k][m, r, j, :n] = a[bounds[s]:bounds[s] + n]
     out.mkdir(parents=True, exist_ok=True)
+    if blind and not choices:
+        raise ValueError("a blind payload needs the mice's own choices as its target")
     teacher = A["factual"]
     if choices:
-        A["teacher"], A["factual"] = teacher, own_choices(A["outcome"])
+        A["factual"] = own_choices(A["outcome"])
+        if blind:
+            A["one_step"][:], A["two_step"][:] = 0, 0       # no teacher, no branches
+        else:
+            A["teacher"] = teacher
     levels = ("factual",) if choices else LEVELS
     ref = reference(A)
     digests = {}
@@ -67,7 +75,7 @@ def build(targets: Path, mice: list[str], out: Path, sessions: int, trials: int,
         digests[k] = hashlib.sha256((out / f"{k}.npy").read_bytes()).hexdigest()
     meta = {"mice": mice, "sessions": ids, "max_sessions": sessions, "max_trials": trials, "trials_cut": cut,
             "n_trials": int((A["outcome"] >= 0).sum()), "ignored_share": float((A["outcome"] == 4).sum() / (A["outcome"] >= 0).sum()),
-            "levels": levels, "ref": ref, "sha256": digests}
+            "levels": levels, **({"blind": True} if blind else {}), "ref": ref, "sha256": digests}
     (out / "meta.json").write_text(json.dumps(meta, indent=1) + "\n")
     return meta
 
@@ -97,6 +105,7 @@ class Payload:
         self.path = Path(path)
         self.meta = json.loads((self.path / "meta.json").read_text())
         self.levels = tuple(self.meta.get("levels", LEVELS))
+        self.blind = self.meta.get("blind", False)
         extra = ("teacher",) if (self.path / "teacher.npy").exists() else ()
         self.arrays = {k: np.load(self.path / f"{k}.npy", mmap_mode="r") for k in ("outcome", *LEVELS, *extra)}
         self.mice = self.meta["mice"]
@@ -130,8 +139,9 @@ def main() -> None:
     ap.add_argument("--sessions", type=int, default=12)
     ap.add_argument("--trials", type=int, default=768)
     ap.add_argument("--choices", action="store_true", help="the mice's own choices as the target (control search)")
+    ap.add_argument("--blind", action="store_true", help="with --choices: write nothing of the teacher")
     a = ap.parse_args()
-    meta = build(a.targets, json.loads(a.mice.read_text()), a.out, a.sessions, a.trials, a.choices)
+    meta = build(a.targets, json.loads(a.mice.read_text()), a.out, a.sessions, a.trials, a.choices, a.blind)
     print(json.dumps({k: meta[k] for k in ("n_trials", "trials_cut", "ignored_share", "ref")}))
 
 
